@@ -570,6 +570,52 @@ class BuildAlbumTest(unittest.TestCase):
         )
         self.assertNotIn("причина 00.jpg", result["message"])
 
+    def test_all_analyses_failed_returns_error(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg"])
+        calls = []
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(
+                calls=calls, fail_names=("a.jpg", "b.jpg", "c.jpg")
+            ),
+            workers=1,
+        )
+        self.assertEqual(result["error"], "too_many_failures")
+        self.assertEqual(
+            result["message"],
+            "Не удалось проанализировать ни одного фото. "
+            "Последняя ошибка: не удалось разобрать ответ модели",
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.output, "album.html"))
+        )
+
+    def test_cache_write_error_warns_without_failing_photos(self):
+        names = ["%02d.jpg" % i for i in range(11)]
+        self._add_photos(names)
+        with mock.patch.object(
+            album_core, "append_cache", side_effect=OSError("disk full")
+        ):
+            result = self._run(
+                count=3,
+                output_dir=self.output,
+                analyze_fn=_make_fake_analyzer(),
+                workers=1,
+            )
+        self.assertNotIn("error", result)
+        self.assertEqual(result["analyzed"], 11)
+        self.assertEqual(result["cached"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["copied"], 3)
+        self.assertIn(
+            "не удалось записать кеш: disk full", result["warnings"]
+        )
+        self.assertEqual(
+            result["warnings"].count("не удалось записать кеш: disk full"), 1
+        )
+
     def test_limit_is_stride_sample(self):
         names = ["%02d.jpg" % i for i in range(10)]
         self._add_photos(names)

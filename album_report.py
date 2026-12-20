@@ -411,6 +411,69 @@ def render_html(selected, reserve, report_meta):
     return "\n".join(parts)
 
 
+def _warn_copy_failure(warnings, photo, exc):
+    warnings.append(
+        "не удалось скопировать %s: %s"
+        % (_photo_basename(photo), str(exc) or exc.__class__.__name__)
+    )
+
+
+def _copy_batch(output_dir, photos, name_fn, warnings, subdir=None):
+    """Скопировать фото под финальными именами, пропуская недоступные.
+
+    Возвращает (список успешно скопированных фото, список их имён).
+    """
+    if subdir:
+        os.makedirs(os.path.join(output_dir, subdir), exist_ok=True)
+    dest_dir = (
+        os.path.join(output_dir, subdir) if subdir else output_dir
+    )
+    staged = []
+    for index, photo in enumerate(list(photos or [])):
+        source = os.fspath(photo["path"])
+        tmp = os.path.join(
+            dest_dir, ".album_tmp_%d_%d" % (os.getpid(), index)
+        )
+        try:
+            shutil.copy2(source, tmp)
+        except OSError as exc:
+            _warn_copy_failure(warnings, photo, exc)
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            continue
+        staged.append((photo, tmp))
+
+    while staged:
+        names = list(name_fn([photo for photo, _tmp in staged]))
+        renamed = []
+        failed_at = None
+        for index, ((photo, tmp), name) in enumerate(zip(staged, names)):
+            destination = os.path.join(output_dir, *name.split("/"))
+            try:
+                os.replace(tmp, destination)
+            except OSError as exc:
+                _warn_copy_failure(warnings, photo, exc)
+                failed_at = index
+                break
+            renamed.append((tmp, destination))
+        if failed_at is None:
+            return [photo for photo, _tmp in staged], names
+        for tmp, destination in renamed:
+            try:
+                os.replace(destination, tmp)
+            except OSError:
+                pass
+        _photo, tmp = staged.pop(failed_at)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return [], []
+
+
 def write_outputs(output_dir, selected, reserve, report_meta):
     """Скопировать отобранные фото, обновить манифест и записать отчёт и HTML."""
     output_dir = os.fspath(output_dir)
@@ -421,24 +484,25 @@ def write_outputs(output_dir, selected, reserve, report_meta):
     manifest = _load_manifest(output_dir)
     _remove_manifest_files(output_dir, manifest)
 
-    ordered, names = _output_names(selected)
-    copied_names = []
-    for photo, name in zip(ordered, names):
-        source = os.fspath(photo["path"])
-        destination = os.path.join(output_dir, name)
-        shutil.copy2(source, destination)
-        copied_names.append(name)
+    meta = dict(report_meta or {})
+    if not meta.get("output_dir"):
+        meta["output_dir"] = output_dir
+    warnings = meta.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = []
+    meta["warnings"] = warnings
 
-    reserve_names = _reserve_names(reserve)
-    if reserve and reserve_names:
-        reserve_dir = os.path.join(output_dir, "reserve")
-        os.makedirs(reserve_dir, exist_ok=True)
-    manifest_entries = list(copied_names)
-    for photo, relative_name in zip(reserve, reserve_names):
-        source = os.fspath(photo["path"])
-        destination = os.path.join(output_dir, *relative_name.split("/"))
-        shutil.copy2(source, destination)
-        manifest_entries.append(relative_name)
+    selected_ordered, _names = _output_names(selected)
+    ordered, copied_names = _copy_batch(
+        output_dir,
+        selected_ordered,
+        lambda photos: _output_names(photos)[1],
+        warnings,
+    )
+    reserve, reserve_names = _copy_batch(
+        output_dir, reserve, _reserve_names, warnings, subdir="reserve"
+    )
+    manifest_entries = list(copied_names) + list(reserve_names)
 
     with open(
         os.path.join(output_dir, MANIFEST_NAME),
@@ -448,10 +512,6 @@ def write_outputs(output_dir, selected, reserve, report_meta):
     ) as fh:
         json.dump(manifest_entries, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
-
-    meta = dict(report_meta or {})
-    if not meta.get("output_dir"):
-        meta["output_dir"] = output_dir
 
     with open(
         os.path.join(output_dir, REPORT_NAME),

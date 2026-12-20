@@ -307,6 +307,66 @@ class OutputTest(unittest.TestCase):
             full = os.path.join(self.output, *relative.split("/"))
             self.assertTrue(os.path.exists(full), relative)
 
+    def test_copy_failure_skips_photo_and_warns(self):
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        missing_selected = _make_photo(self.source, "b.jpg", self._ts(19))
+        c = _make_photo(self.source, "c.jpg", self._ts(20))
+        os.remove(missing_selected["path"])
+        reserve_ok = _make_photo(
+            self.source, "r_ok.jpg", self._ts(21), reason=None
+        )
+        missing_reserve = _make_photo(
+            self.source, "r_missing.jpg", self._ts(22), reason=None
+        )
+        os.remove(missing_reserve["path"])
+        meta = _make_meta(self.output)
+        result = album_report.write_outputs(
+            self.output,
+            [a, missing_selected, c],
+            [reserve_ok, missing_reserve],
+            meta,
+        )
+        self.assertEqual(result["copied"], 2)
+        self.assertEqual(
+            result["manifest"],
+            ["01_a.jpg", "02_c.jpg", "reserve/01_r_ok.jpg"],
+        )
+        warnings = meta["warnings"]
+        self.assertTrue(
+            any("не удалось скопировать b.jpg" in w for w in warnings),
+            warnings,
+        )
+        self.assertTrue(
+            any("не удалось скопировать r_missing.jpg" in w for w in warnings),
+            warnings,
+        )
+        self.assertTrue(os.path.exists(os.path.join(self.output, "01_a.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "02_c.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(self.output, "02_b.jpg")))
+        self.assertTrue(
+            os.path.exists(
+                os.path.join(self.output, "reserve", "01_r_ok.jpg")
+            )
+        )
+        with open(
+            os.path.join(self.output, "report.md"), "r", encoding="utf-8"
+        ) as fh:
+            report = fh.read()
+        self.assertIn("не удалось скопировать b.jpg", report)
+        self.assertNotIn("02_b.jpg", report)
+        with open(
+            os.path.join(self.output, "album.html"), "r", encoding="utf-8"
+        ) as fh:
+            page = fh.read()
+        srcs = re.findall(r'<img[^>]+src="([^"]+)"', page)
+        resolved = [urllib.parse.unquote(src) for src in srcs]
+        self.assertEqual(
+            resolved, ["01_a.jpg", "02_c.jpg", "reserve/01_r_ok.jpg"]
+        )
+        for relative in resolved:
+            full = os.path.join(self.output, *relative.split("/"))
+            self.assertTrue(os.path.exists(full), relative)
+
     def test_reserve_block_hidden_when_empty(self):
         selected = [_make_photo(self.source, "a.jpg", self._ts(18))]
         reserve = [

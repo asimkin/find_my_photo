@@ -299,6 +299,7 @@ def build_album(
     tokens_completion = 0
     consecutive_failures = 0
     last_photo_error = None
+    warnings = []
     done_count = 0
     stop_error = None
     interrupted_error = None
@@ -337,8 +338,14 @@ def build_album(
                         "completion_tokens": completion_tokens,
                     },
                 }
-                append_cache(cache_path, entry)
-                cache[info["key"]] = entry
+                try:
+                    append_cache(cache_path, entry)
+                except OSError as exc:
+                    warning = "не удалось записать кеш: %s" % (
+                        str(exc) or exc.__class__.__name__
+                    )
+                    if warning not in warnings:
+                        warnings.append(warning)
                 analyzed_count += 1
                 tokens_prompt += prompt_tokens
                 tokens_completion += completion_tokens
@@ -432,7 +439,12 @@ def build_album(
     if stop_error is not None:
         return stop_error
 
-    warnings = []
+    if not records and failed_count > 0:
+        message = "Не удалось проанализировать ни одного фото."
+        if last_photo_error:
+            message += " Последняя ошибка: %s" % last_photo_error
+        return {"error": "too_many_failures", "message": message}
+
     time_reliable = True
     if records:
         exif_count = sum(

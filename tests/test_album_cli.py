@@ -156,6 +156,17 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("Укажи папку с фотографиями", stdout)
 
+    def test_tty_prompt_eof_returns_2(self):
+        class _TtyStdin(io.StringIO):
+            def isatty(self):
+                return True
+
+        with mock.patch("sys.stdin", _TtyStdin()):
+            with mock.patch("builtins.input", side_effect=EOFError):
+                code, stdout, _stderr = self._run_main([])
+        self.assertEqual(code, 2)
+        self.assertIn("Ввод прерван", stdout)
+
     def test_invalid_count_returns_2(self):
         folder = os.path.join(self.tmp.name, "any")
         code, _stdout, _stderr = self._run_main([folder, "-n", "0"])

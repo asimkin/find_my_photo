@@ -85,7 +85,11 @@ def _pick_photos_folder():
         print("Укажи папку с фотографиями")
         return None
     while True:
-        answer = input("Путь к папке с фото: ").strip()
+        try:
+            answer = input("Путь к папке с фото: ").strip()
+        except EOFError:
+            print("Ввод прерван")
+            return None
         if not answer:
             print("Укажи папку с фотографиями")
             continue
