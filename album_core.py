@@ -298,6 +298,7 @@ def build_album(
     tokens_prompt = 0
     tokens_completion = 0
     consecutive_failures = 0
+    last_photo_error = None
     done_count = 0
     stop_error = None
     interrupted_error = None
@@ -306,6 +307,7 @@ def build_album(
     def consume(future, info):
         nonlocal analyzed_count, cached_count, failed_count
         nonlocal tokens_prompt, tokens_completion, consecutive_failures
+        nonlocal last_photo_error
         try:
             if info["cached"]:
                 image_hash = future.result()
@@ -349,9 +351,10 @@ def build_album(
             if not future.done():
                 return "retry", None
             return "interrupted", "Прогон прерван пользователем"
-        except Exception:
+        except Exception as exc:
             failed_count += 1
             consecutive_failures += 1
+            last_photo_error = str(exc) or exc.__class__.__name__
             return "error", None
 
     try:
@@ -384,13 +387,17 @@ def build_album(
                         and consecutive_failures >= _MAX_CONSECUTIVE_FAILURES
                     ):
                         stop = True
+                        message = (
+                            "%d ошибок анализа фото подряд — "
+                            "прогон остановлен"
+                        ) % _MAX_CONSECUTIVE_FAILURES
+                        if last_photo_error:
+                            message += (
+                                ". Последняя ошибка: %s" % last_photo_error
+                            )
                         stop_error = {
                             "error": "too_many_failures",
-                            "message": (
-                                "%d ошибок анализа фото подряд — "
-                                "прогон остановлен"
-                            )
-                            % _MAX_CONSECUTIVE_FAILURES,
+                            "message": message,
                         }
                 done_count += 1
                 if progress_callback is not None:

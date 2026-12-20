@@ -540,10 +540,35 @@ class BuildAlbumTest(unittest.TestCase):
         )
         self.assertEqual(result["error"], "too_many_failures")
         self.assertIn("message", result)
+        self.assertIn(
+            "Последняя ошибка: не удалось разобрать ответ модели",
+            result["message"],
+        )
         self.assertEqual(len(calls), 10)
         lines = _read_lines(os.path.join(self.output, album_core.CACHE_FILE))
         self.assertEqual(len(lines), 1)
         self.assertIn("_header", json.loads(lines[0]))
+
+    def test_circuit_breaker_reports_last_error(self):
+        names = ["%02d.jpg" % i for i in range(11)]
+        self._add_photos(names)
+
+        def analyze(jpeg, path):
+            name = os.path.basename(path)
+            raise VlmError("HTTP 400: причина %s" % name)
+
+        result = self._run(
+            count=3,
+            output_dir=self.output,
+            analyze_fn=analyze,
+            workers=1,
+        )
+        self.assertEqual(result["error"], "too_many_failures")
+        self.assertIn(
+            "Последняя ошибка: HTTP 400: причина 09.jpg",
+            result["message"],
+        )
+        self.assertNotIn("причина 00.jpg", result["message"])
 
     def test_limit_is_stride_sample(self):
         names = ["%02d.jpg" % i for i in range(10)]
