@@ -53,12 +53,39 @@ def _output_names(selected):
     return ordered, names
 
 
+def _reserve_names(reserve):
+    """Вернуть относительные имена копий запасных: reserve/01_<basename>..."""
+    reserve = list(reserve or [])
+    width = _prefix_width(len(reserve))
+    names = []
+    for index, photo in enumerate(reserve, 1):
+        basename = photo.get("basename")
+        if not basename:
+            basename = os.path.basename(str(photo.get("path") or ""))
+        names.append("reserve/%0*d_%s" % (width, index, basename))
+    return names
+
+
 def _basename_only(name):
     text = str(name).replace("\\", "/")
     base = text.rsplit("/", 1)[-1]
     if base in ("", ".", ".."):
         return None
     return base
+
+
+def _safe_manifest_path(name):
+    """Оставить только безопасный относительный путь: файл или reserve/файл."""
+    text = str(name).replace("\\", "/")
+    parts = text.split("/")
+    if len(parts) == 1:
+        base = _basename_only(parts[0])
+        return base
+    if len(parts) == 2 and parts[0] == "reserve":
+        base = _basename_only(parts[1])
+        if base is not None:
+            return "reserve/" + base
+    return None
 
 
 def _load_manifest(output_dir):
@@ -75,10 +102,10 @@ def _load_manifest(output_dir):
 
 def _remove_manifest_files(output_dir, manifest):
     for name in manifest:
-        base = _basename_only(name)
-        if base is None:
+        relative = _safe_manifest_path(name)
+        if relative is None:
             continue
-        full = os.path.join(output_dir, base)
+        full = os.path.join(output_dir, *relative.split("/"))
         if os.path.isfile(full) or os.path.islink(full):
             try:
                 os.remove(full)
@@ -282,9 +309,10 @@ def _photo_basename(photo):
     return str(basename)
 
 
-def _card_html(photo, show_reason):
+def _card_html(photo, show_reason, src_name=None):
     basename = _photo_basename(photo)
-    src = _esc(urllib.parse.quote(basename))
+    link_name = src_name if src_name is not None else basename
+    src = _esc(urllib.parse.quote(link_name))
     caption = _esc(photo.get("caption", ""))
     alt = caption if caption else _esc(basename)
     scene = _esc(photo.get("scene", ""))
@@ -361,8 +389,11 @@ def render_html(selected, reserve, report_meta):
     if reserve:
         parts.append("<h2>Запасные (%d)</h2>" % len(reserve))
         parts.append('<div class="grid">')
-        for photo in reserve:
-            parts.append(_card_html(photo, show_reason=False))
+        reserve_names = _reserve_names(reserve)
+        for photo, reserve_name in zip(reserve, reserve_names):
+            parts.append(
+                _card_html(photo, show_reason=False, src_name=reserve_name)
+            )
         parts.append("</div>")
 
     parts.extend(
@@ -395,13 +426,24 @@ def write_outputs(output_dir, selected, reserve, report_meta):
         shutil.copy2(source, destination)
         copied_names.append(name)
 
+    reserve_names = _reserve_names(reserve)
+    if reserve and reserve_names:
+        reserve_dir = os.path.join(output_dir, "reserve")
+        os.makedirs(reserve_dir, exist_ok=True)
+    manifest_entries = list(copied_names)
+    for photo, relative_name in zip(reserve, reserve_names):
+        source = os.fspath(photo["path"])
+        destination = os.path.join(output_dir, *relative_name.split("/"))
+        shutil.copy2(source, destination)
+        manifest_entries.append(relative_name)
+
     with open(
         os.path.join(output_dir, MANIFEST_NAME),
         "w",
         encoding="utf-8",
         newline="\n",
     ) as fh:
-        json.dump(copied_names, fh, ensure_ascii=False, indent=2)
+        json.dump(manifest_entries, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
 
     meta = dict(report_meta or {})
@@ -427,5 +469,5 @@ def write_outputs(output_dir, selected, reserve, report_meta):
     return {
         "output_folder": output_dir,
         "copied": len(copied_names),
-        "manifest": copied_names,
+        "manifest": manifest_entries,
     }

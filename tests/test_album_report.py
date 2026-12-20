@@ -201,6 +201,90 @@ class OutputTest(unittest.TestCase):
         self.assertIn("3 кадра: 1", md)
         self.assertIn("мало уникальных серий: 2 < 15", md)
 
+    def test_reserve_copies_and_html_src(self):
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        reserve_1 = _make_photo(
+            self.source,
+            "Для соц сетей 02.jpg",
+            self._ts(19),
+            caption="Запасной кадр",
+            reason=None,
+        )
+        reserve_2 = _make_photo(self.source, "b.jpg", self._ts(20))
+        result = album_report.write_outputs(
+            self.output, [a], [reserve_1, reserve_2], _make_meta(self.output)
+        )
+        expected_manifest = [
+            "01_a.jpg",
+            "reserve/01_Для соц сетей 02.jpg",
+            "reserve/02_b.jpg",
+        ]
+        self.assertEqual(result["manifest"], expected_manifest)
+        self.assertEqual(result["copied"], 1)
+        reserve_copy = os.path.join(
+            self.output, "reserve", "01_Для соц сетей 02.jpg"
+        )
+        self.assertTrue(os.path.exists(reserve_copy))
+        with open(reserve_copy, "rb") as fh:
+            self.assertEqual(fh.read(), b"photo:" + "Для соц сетей 02.jpg".encode("utf-8"))
+        with open(
+            os.path.join(self.output, "album_manifest.json"),
+            "r",
+            encoding="utf-8",
+        ) as fh:
+            self.assertEqual(json.load(fh), expected_manifest)
+        html = album_report.render_html(
+            [a], [reserve_1, reserve_2], _make_meta(self.output)
+        )
+        src_1 = urllib.parse.quote("reserve/01_Для соц сетей 02.jpg")
+        src_2 = urllib.parse.quote("reserve/02_b.jpg")
+        self.assertIn('src="' + src_1 + '"', html)
+        self.assertIn('src="' + src_2 + '"', html)
+        self.assertTrue(src_1.startswith("reserve/01_%D0%94"))
+
+    def test_second_run_removes_stale_reserve_and_keeps_unrelated(self):
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        r1 = _make_photo(self.source, "res1.jpg", self._ts(19))
+        r2 = _make_photo(self.source, "res2.jpg", self._ts(20))
+        r3 = _make_photo(self.source, "res3.jpg", self._ts(21))
+        meta = _make_meta(self.output)
+        first = album_report.write_outputs(self.output, [a], [r1, r2], meta)
+        self.assertEqual(
+            first["manifest"],
+            ["01_a.jpg", "reserve/01_res1.jpg", "reserve/02_res2.jpg"],
+        )
+        keep_root = os.path.join(self.output, "keep.txt")
+        keep_reserve = os.path.join(self.output, "reserve", "keep.txt")
+        for path in (keep_root, keep_reserve):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("не трогать")
+
+        second = album_report.write_outputs(self.output, [a], [r3], meta)
+        self.assertEqual(
+            second["manifest"], ["01_a.jpg", "reserve/01_res3.jpg"]
+        )
+        self.assertTrue(
+            os.path.exists(os.path.join(self.output, "reserve", "01_res3.jpg"))
+        )
+        self.assertFalse(
+            os.path.exists(os.path.join(self.output, "reserve", "01_res1.jpg"))
+        )
+        self.assertFalse(
+            os.path.exists(os.path.join(self.output, "reserve", "02_res2.jpg"))
+        )
+        self.assertTrue(os.path.exists(keep_root))
+        self.assertTrue(os.path.exists(keep_reserve))
+
+        third = album_report.write_outputs(self.output, [a], [], meta)
+        self.assertEqual(third["manifest"], ["01_a.jpg"])
+        self.assertFalse(
+            os.path.exists(os.path.join(self.output, "reserve", "01_res3.jpg"))
+        )
+        self.assertTrue(os.path.exists(keep_root))
+        self.assertTrue(os.path.exists(keep_reserve))
+        html = album_report.render_html([a], [], meta)
+        self.assertNotIn("Запасные", html)
+
     def test_reserve_block_hidden_when_empty(self):
         selected = [_make_photo(self.source, "a.jpg", self._ts(18))]
         reserve = [
