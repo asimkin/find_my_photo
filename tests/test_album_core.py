@@ -1,6 +1,8 @@
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -419,6 +421,110 @@ class BuildAlbumTest(unittest.TestCase):
             sorted(os.path.basename(p) for p in second_calls),
             ["c.jpg", "d.jpg", "e.jpg"],
         )
+
+    def test_fatal_parallel_neighbors_cached(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg"])
+        barrier = threading.Barrier(3)
+        base = _make_fake_analyzer()
+
+        def analyze(jpeg, path):
+            name = os.path.basename(path)
+            barrier.wait(timeout=5)
+            if name == "a.jpg":
+                raise FatalVlmError("HTTP 401: unauthorized")
+            time.sleep(0.15 if name == "c.jpg" else 0.02)
+            return base(jpeg, path)
+
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=analyze,
+            workers=3,
+        )
+        self.assertEqual(result["error"], "fatal")
+        self.assertIn("401", result["message"])
+        _header, entries = self._cache_entries()
+        self.assertEqual(
+            sorted(os.path.basename(entry["path"]) for entry in entries),
+            ["b.jpg", "c.jpg"],
+        )
+        for entry in entries:
+            self.assertEqual(
+                entry["usage"],
+                {"prompt_tokens": 100, "completion_tokens": 20},
+            )
+        second_calls = []
+        second = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(calls=second_calls),
+        )
+        self.assertNotIn("error", second)
+        self.assertEqual(second["cached"], 2)
+        self.assertEqual(second["analyzed"], 1)
+        self.assertEqual(
+            [os.path.basename(p) for p in second_calls], ["a.jpg"]
+        )
+
+    def test_circuit_breaker_keeps_parallel_success(self):
+        names = ["%02d.jpg" % i for i in range(11)]
+        self._add_photos(names)
+        base = _make_fake_analyzer()
+
+        def analyze(jpeg, path):
+            name = os.path.basename(path)
+            if name == "01.jpg":
+                time.sleep(0.3)
+                return base(jpeg, path)
+            raise VlmError("ошибка анализа")
+
+        result = self._run(
+            count=3,
+            output_dir=self.output,
+            analyze_fn=analyze,
+            workers=2,
+        )
+        self.assertEqual(result["error"], "too_many_failures")
+        _header, entries = self._cache_entries()
+        self.assertEqual(
+            [os.path.basename(entry["path"]) for entry in entries],
+            ["01.jpg"],
+        )
+        self.assertEqual(
+            entries[0]["usage"],
+            {"prompt_tokens": 100, "completion_tokens": 20},
+        )
+
+    def test_interrupted_parallel_neighbors_cached(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg"])
+        barrier = threading.Barrier(3)
+        base = _make_fake_analyzer()
+
+        def analyze(jpeg, path):
+            name = os.path.basename(path)
+            barrier.wait(timeout=5)
+            if name == "a.jpg":
+                raise KeyboardInterrupt()
+            time.sleep(0.15)
+            return base(jpeg, path)
+
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=analyze,
+            workers=3,
+        )
+        self.assertEqual(result["error"], "interrupted")
+        _header, entries = self._cache_entries()
+        self.assertEqual(
+            sorted(os.path.basename(entry["path"]) for entry in entries),
+            ["b.jpg", "c.jpg"],
+        )
+        for entry in entries:
+            self.assertEqual(
+                entry["usage"],
+                {"prompt_tokens": 100, "completion_tokens": 20},
+            )
 
     def test_circuit_breaker_10_failures(self):
         names = ["%02d.jpg" % i for i in range(12)]

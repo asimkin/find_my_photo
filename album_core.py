@@ -303,62 +303,87 @@ def build_album(
     interrupted_error = None
     stop = False
 
+    def consume(future, info):
+        nonlocal analyzed_count, cached_count, failed_count
+        nonlocal tokens_prompt, tokens_completion, consecutive_failures
+        try:
+            if info["cached"]:
+                image_hash = future.result()
+                cached_count += 1
+                consecutive_failures = 0
+                records.append(
+                    _build_record(info, info["cached_analysis"], image_hash)
+                )
+            else:
+                image_hash, result = future.result()
+                if not isinstance(result, dict) or not isinstance(
+                    result.get("analysis"), dict
+                ):
+                    raise VlmError("Некорректный результат анализа")
+                analysis = result["analysis"]
+                usage = result.get("usage") or {}
+                prompt_tokens = _as_int(usage.get("prompt_tokens"))
+                completion_tokens = _as_int(usage.get("completion_tokens"))
+                entry = {
+                    "key": info["key"],
+                    "path": info["path"],
+                    "size": info["size"],
+                    "mtime_ns": info["mtime_ns"],
+                    "analysis": analysis,
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                    },
+                }
+                append_cache(cache_path, entry)
+                cache[info["key"]] = entry
+                analyzed_count += 1
+                tokens_prompt += prompt_tokens
+                tokens_completion += completion_tokens
+                consecutive_failures = 0
+                records.append(_build_record(info, analysis, image_hash))
+            return "ok", None
+        except FatalVlmError as exc:
+            return "fatal", str(exc)
+        except KeyboardInterrupt:
+            if not future.done():
+                return "retry", None
+            return "interrupted", "Прогон прерван пользователем"
+        except Exception:
+            failed_count += 1
+            consecutive_failures += 1
+            return "error", None
+
     try:
         while pending and not stop:
             done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
             for future in done:
                 info = pending.pop(future)
-                try:
-                    if info["cached"]:
-                        image_hash = future.result()
-                        cached_count += 1
-                        consecutive_failures = 0
-                        records.append(
-                            _build_record(
-                                info, info["cached_analysis"], image_hash
-                            )
-                        )
-                    else:
-                        image_hash, result = future.result()
-                        if not isinstance(result, dict) or not isinstance(
-                            result.get("analysis"), dict
-                        ):
-                            raise VlmError("Некорректный результат анализа")
-                        analysis = result["analysis"]
-                        usage = result.get("usage") or {}
-                        prompt_tokens = _as_int(usage.get("prompt_tokens"))
-                        completion_tokens = _as_int(
-                            usage.get("completion_tokens")
-                        )
-                        entry = {
-                            "key": info["key"],
-                            "path": info["path"],
-                            "size": info["size"],
-                            "mtime_ns": info["mtime_ns"],
-                            "analysis": analysis,
-                            "usage": {
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                            },
+                status, message = consume(future, info)
+                if status == "retry":
+                    pending[future] = info
+                    if not stop:
+                        stop = True
+                        interrupted_error = {
+                            "error": "interrupted",
+                            "message": "Прогон прерван пользователем",
                         }
-                        append_cache(cache_path, entry)
-                        cache[info["key"]] = entry
-                        analyzed_count += 1
-                        tokens_prompt += prompt_tokens
-                        tokens_completion += completion_tokens
-                        consecutive_failures = 0
-                        records.append(
-                            _build_record(info, analysis, image_hash)
-                        )
-                except FatalVlmError as exc:
-                    stop_error = {"error": "fatal", "message": str(exc)}
-                    stop = True
-                except KeyboardInterrupt:
-                    raise
-                except Exception:
-                    failed_count += 1
-                    consecutive_failures += 1
-                    if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                    continue
+                if not stop:
+                    if status == "fatal":
+                        stop = True
+                        stop_error = {"error": "fatal", "message": message}
+                    elif status == "interrupted":
+                        stop = True
+                        interrupted_error = {
+                            "error": "interrupted",
+                            "message": message,
+                        }
+                    elif (
+                        status == "error"
+                        and consecutive_failures >= _MAX_CONSECUTIVE_FAILURES
+                    ):
+                        stop = True
                         stop_error = {
                             "error": "too_many_failures",
                             "message": (
@@ -367,22 +392,32 @@ def build_album(
                             )
                             % _MAX_CONSECUTIVE_FAILURES,
                         }
-                        stop = True
-
                 done_count += 1
                 if progress_callback is not None:
                     progress_callback(done_count, total)
-                if stop:
-                    break
-                submit_next()
+                if not stop:
+                    submit_next()
     except KeyboardInterrupt:
         interrupted_error = {
             "error": "interrupted",
             "message": "Прогон прерван пользователем",
         }
+        stop = True
     finally:
         for future in list(pending):
             future.cancel()
+        for future in list(pending):
+            info = pending.pop(future)
+            if future.cancelled():
+                continue
+            while True:
+                status, _message = consume(future, info)
+                if status == "retry":
+                    continue
+                done_count += 1
+                if progress_callback is not None:
+                    progress_callback(done_count, total)
+                break
         executor.shutdown(wait=True, cancel_futures=True)
 
     if interrupted_error is not None:
