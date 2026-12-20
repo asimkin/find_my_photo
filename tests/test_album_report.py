@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 import unittest
 import urllib.parse
@@ -146,8 +147,8 @@ class OutputTest(unittest.TestCase):
         )
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;", html)
-        encoded = urllib.parse.quote("Для соц сетей 01.jpg")
-        self.assertTrue(encoded.startswith("%D0%94"))
+        encoded = urllib.parse.quote("01_Для соц сетей 01.jpg")
+        self.assertTrue(encoded.startswith("01_%D0%94"))
         self.assertTrue(encoded.endswith("%2001.jpg"))
         self.assertIn('src="' + encoded + '"', html)
         self.assertIn('loading="lazy"', html)
@@ -284,6 +285,27 @@ class OutputTest(unittest.TestCase):
         self.assertTrue(os.path.exists(keep_reserve))
         html = album_report.render_html([a], [], meta)
         self.assertNotIn("Запасные", html)
+
+    def test_selected_html_srcs_exist_after_write_outputs(self):
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        b = _make_photo(self.source, "Для соц сетей.jpg", self._ts(19))
+        reserve = _make_photo(self.source, "r.jpg", self._ts(20))
+        album_report.write_outputs(
+            self.output, [a, b], [reserve], _make_meta(self.output)
+        )
+        with open(
+            os.path.join(self.output, "album.html"), "r", encoding="utf-8"
+        ) as fh:
+            page = fh.read()
+        srcs = re.findall(r'<img[^>]+src="([^"]+)"', page)
+        resolved = [urllib.parse.unquote(src) for src in srcs]
+        self.assertIn("01_a.jpg", resolved)
+        self.assertIn("02_Для соц сетей.jpg", resolved)
+        self.assertIn("reserve/01_r.jpg", resolved)
+        self.assertEqual(len(resolved), 3)
+        for relative in resolved:
+            full = os.path.join(self.output, *relative.split("/"))
+            self.assertTrue(os.path.exists(full), relative)
 
     def test_reserve_block_hidden_when_empty(self):
         selected = [_make_photo(self.source, "a.jpg", self._ts(18))]

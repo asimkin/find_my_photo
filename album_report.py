@@ -380,8 +380,11 @@ def render_html(selected, reserve, report_meta):
     parts.append("<h2>Выбранные фото (%d)</h2>" % len(selected))
     if selected:
         parts.append('<div class="grid">')
-        for photo in selected:
-            parts.append(_card_html(photo, show_reason=True))
+        ordered, selected_names = _output_names(selected)
+        for photo, selected_name in zip(ordered, selected_names):
+            parts.append(
+                _card_html(photo, show_reason=True, src_name=selected_name)
+            )
         parts.append("</div>")
     else:
         parts.append("<p>Нет выбранных фото.</p>")
