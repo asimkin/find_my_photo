@@ -242,7 +242,7 @@ class HttpTest(unittest.TestCase):
         )
         body = self._body(req)
         self.assertEqual(body["model"], V.DEFAULT_MODEL)
-        self.assertEqual(body["temperature"], 0.2)
+        self.assertNotIn("temperature", body)
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertEqual(body["messages"][0]["role"], "system")
         user = body["messages"][1]

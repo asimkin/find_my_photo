@@ -118,7 +118,6 @@ def build_request_body(jpeg, model=DEFAULT_MODEL, use_json_format=True):
     b64 = base64.b64encode(jpeg).decode("ascii")
     body = {
         "model": model,
-        "temperature": 0.2,
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {
