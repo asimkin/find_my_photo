@@ -1,0 +1,235 @@
+import json
+import os
+import tempfile
+import unittest
+import urllib.parse
+from datetime import datetime
+
+import album_report
+
+
+def _make_photo(source_dir, name, taken_at, **overrides):
+    path = os.path.join(source_dir, name)
+    with open(path, "wb") as fh:
+        fh.write(b"photo:" + name.encode("utf-8"))
+    photo = {
+        "path": path,
+        "basename": name,
+        "taken_at": taken_at,
+        "scene": "people",
+        "caption": "Люди на празднике",
+        "beauty": 8,
+        "interest": 7,
+        "quality": "good",
+        "issues": [],
+        "score": 7.55,
+        "reason": "fill",
+    }
+    photo.update(overrides)
+    return photo
+
+
+def _make_meta(output_dir, **overrides):
+    meta = {
+        "total": 3,
+        "analyzed": 2,
+        "cached": 1,
+        "failed": 0,
+        "elapsed": 1.25,
+        "tokens": {"prompt": 1000, "completion": 500},
+        "cost": 0.00035,
+        "warnings": [],
+        "cluster_sizes": {1: 2, 2: 1},
+        "time_range": ("16:41", "22:06"),
+        "model": "gpt-6-luna",
+        "output_dir": output_dir,
+    }
+    meta.update(overrides)
+    return meta
+
+
+class OutputTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.source = os.path.join(self.root, "source")
+        self.output = os.path.join(self.root, "album_picks")
+        os.makedirs(self.source)
+
+    def _ts(self, hour, minute=0):
+        return datetime(2026, 11, 20, hour, minute, 0).timestamp()
+
+    def test_copy_order_prefix_and_manifest(self):
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        b = _make_photo(self.source, "b.jpg", self._ts(19))
+        meta = _make_meta(self.output)
+        # Передаём не по порядку — копии всё равно должны идти по времени.
+        result = album_report.write_outputs(
+            self.output, [b, a], [], meta
+        )
+        self.assertEqual(result["output_folder"], self.output)
+        self.assertEqual(result["copied"], 2)
+        self.assertEqual(result["manifest"], ["01_a.jpg", "02_b.jpg"])
+        self.assertTrue(
+            os.path.exists(os.path.join(self.output, "01_a.jpg"))
+        )
+        self.assertTrue(
+            os.path.exists(os.path.join(self.output, "02_b.jpg"))
+        )
+        with open(os.path.join(self.output, "01_a.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), b"photo:a.jpg")
+        with open(
+            os.path.join(self.output, "album_manifest.json"),
+            "r",
+            encoding="utf-8",
+        ) as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest, ["01_a.jpg", "02_b.jpg"])
+        self.assertTrue(
+            os.path.exists(os.path.join(self.output, "report.md"))
+        )
+        self.assertTrue(
+            os.path.exists(os.path.join(self.output, "album.html"))
+        )
+
+    def test_second_run_removes_stale_from_manifest_only(self):
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        b = _make_photo(self.source, "b.jpg", self._ts(19))
+        c = _make_photo(self.source, "c.jpg", self._ts(20))
+        meta = _make_meta(self.output)
+        first = album_report.write_outputs(self.output, [a, b, c], [], meta)
+        self.assertEqual(first["manifest"], ["01_a.jpg", "02_b.jpg", "03_c.jpg"])
+        keep_path = os.path.join(self.output, "keep.txt")
+        with open(keep_path, "w", encoding="utf-8") as fh:
+            fh.write("не трогать")
+
+        second = album_report.write_outputs(self.output, [a, b], [], meta)
+        self.assertEqual(second["copied"], 2)
+        self.assertEqual(second["manifest"], ["01_a.jpg", "02_b.jpg"])
+        self.assertTrue(os.path.exists(os.path.join(self.output, "01_a.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "02_b.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(self.output, "03_c.jpg")))
+        self.assertTrue(os.path.exists(keep_path))
+
+    def test_manifest_traversal_is_ignored(self):
+        outside = os.path.join(self.root, "outside.txt")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("снаружи")
+        os.makedirs(self.output)
+        with open(
+            os.path.join(self.output, "album_manifest.json"),
+            "w",
+            encoding="utf-8",
+        ) as fh:
+            json.dump(["../outside.txt", "01_old.jpg"], fh)
+        with open(
+            os.path.join(self.output, "01_old.jpg"), "wb"
+        ) as fh:
+            fh.write(b"old")
+        a = _make_photo(self.source, "a.jpg", self._ts(18))
+        album_report.write_outputs(self.output, [a], [], _make_meta(self.output))
+        self.assertTrue(os.path.exists(outside))
+        self.assertFalse(os.path.exists(os.path.join(self.output, "01_old.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "01_a.jpg")))
+
+    def test_html_escapes_caption_and_quotes_links(self):
+        photo = _make_photo(
+            self.source,
+            "Для соц сетей 01.jpg",
+            self._ts(18),
+            caption="<script>alert(1)</script>",
+            reason="<b>cat-first</b>",
+        )
+        html = album_report.render_html(
+            [photo], [], _make_meta(self.output)
+        )
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+        encoded = urllib.parse.quote("Для соц сетей 01.jpg")
+        self.assertTrue(encoded.startswith("%D0%94"))
+        self.assertTrue(encoded.endswith("%2001.jpg"))
+        self.assertIn('src="' + encoded + '"', html)
+        self.assertIn('loading="lazy"', html)
+        self.assertIn("Оценка модели, причина — алгоритм отбора", html)
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+
+    def test_report_contains_stats_and_warnings(self):
+        photo = _make_photo(
+            self.source,
+            "a.jpg",
+            self._ts(18, 30),
+            scene="stage",
+            caption="Сцена | зал",
+            reason="cat-first:stage",
+        )
+        meta = _make_meta(
+            self.output,
+            total=5,
+            analyzed=3,
+            cached=2,
+            failed=1,
+            elapsed=12.34,
+            tokens={"prompt": 1000, "completion": 500},
+            cost=0.0006,
+            warnings=["мало уникальных серий: 2 < 15"],
+            cluster_sizes={1: 2, 3: 1},
+            time_range=("16:41", "22:06"),
+        )
+        md = album_report.render_report_md([photo], meta)
+        self.assertIn(
+            "| № | файл | время | сцена | beauty | interest | подпись | причина |",
+            md,
+        )
+        self.assertIn("01_a.jpg", md)
+        self.assertIn("18:30", md)
+        self.assertIn("stage", md)
+        self.assertIn("cat-first:stage", md)
+        self.assertIn("Сцена \\| зал", md)
+        self.assertIn("Всего фото: 5", md)
+        self.assertIn("Проанализировано моделью: 3", md)
+        self.assertIn("Из кеша: 2", md)
+        self.assertIn("Ошибок анализа: 1", md)
+        self.assertIn("Время работы: 12.34 с", md)
+        self.assertIn("Модель: gpt-6-luna", md)
+        self.assertIn("16:41–22:06", md)
+        self.assertIn("Токены: вход 1000, выход 500", md)
+        self.assertIn("Оценка стоимости: $0.0006", md)
+        self.assertIn("Распределение серий", md)
+        self.assertIn("1 кадр: 2", md)
+        self.assertIn("3 кадра: 1", md)
+        self.assertIn("мало уникальных серий: 2 < 15", md)
+
+    def test_reserve_block_hidden_when_empty(self):
+        selected = [_make_photo(self.source, "a.jpg", self._ts(18))]
+        reserve = [
+            _make_photo(
+                self.source,
+                "b.jpg",
+                self._ts(19),
+                caption="Запасной кадр",
+                reason=None,
+            )
+        ]
+        html_empty = album_report.render_html(
+            selected, [], _make_meta(self.output)
+        )
+        self.assertNotIn("Запасные", html_empty)
+        html_with = album_report.render_html(
+            selected, reserve, _make_meta(self.output)
+        )
+        self.assertIn("Запасные", html_with)
+        self.assertIn("Запасной кадр", html_with)
+
+
+class CostTest(unittest.TestCase):
+    def test_estimate_cost(self):
+        self.assertAlmostEqual(
+            album_report.estimate_cost("gpt-6-luna", 1000, 1000), 0.0006
+        )
+        self.assertIsNone(album_report.estimate_cost("other-model", 1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
