@@ -17,7 +17,7 @@ from album_select import VALID_ISSUES, VALID_SCENES, dhash64
 DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_BASE_URL = "https://ai-proxy.vk.team/v1"
 PROMPT_VERSION = "v1"
-REVIEW_PROMPT_VERSION = "v1"
+REVIEW_PROMPT_VERSION = "v2"
 MODEL_PRICES = {"gpt-6-luna": (0.10, 0.50)}
 
 VALID_QUALITIES = ("good", "ok", "bad")
@@ -53,27 +53,24 @@ _CLARIFY_PROMPT = (
     "без markdown-обёртки и пояснений."
 )
 
-_REVIEW_SYSTEM_PROMPT = (
-    "Ты эксперт-фотограф. Сравниваешь кадры с мероприятий и находишь "
-    "семантические дубли. Отвечай ТОЛЬКО валидным JSON-объектом без "
-    "markdown-обёртки и пояснений."
-)
+_REVIEW_SYSTEM_PROMPT = "Ты эксперт-фотограф. Отвечай только JSON."
 
 _REVIEW_USER_PROMPT = (
-    "На изображении — контактный лист с пронумерованными плитками 1..N.\n"
-    "Найди группы фотографий, которые по сути одинаковые: один и тот же "
-    "человек или одни и те же люди в той же сцене, одна и та же "
-    "активность, стол, выступление или момент, даже если кадры сняты с "
-    "другого ракурса, другой камерой или в другое время.\n"
-    "НЕ объединяй просто фотографии одной категории: два разных спикера, "
-    "разные люди за разными столами — не дубли.\n"
-    "В сомнении не объединяй.\n"
-    "Верни строго JSON-объект по схеме:\n"
-    "{\n"
-    '  "duplicate_groups": [{"indices": [1, 2, 3], "reason": "кратко по-русски"}]\n'
-    "}\n"
-    "indices — номера плиток (1-based), минимум 2 элемента в группе. "
-    'Если дублей нет — {"duplicate_groups": []}.'
+    "Ниже N фото с мероприятия для подарочного альбома (история дня). "
+    "Найди группы фото, которые по сути дублируют друг друга по главному "
+    "объекту/теме, то есть одно из них лишнее в альбоме: "
+    "1) один и тот же человек в главной роли/крупно (даже в других "
+    "обстоятельствах, ракурсах и в другое время); "
+    "2) одна и та же активность/игровой стол/локация/сцена/сюжет (даже в "
+    "разные моменты и с разных ракурсов). "
+    "НЕ объединяй кадры только по общей категории (два разных гостя, два "
+    "разных спикера на сцене, разные компании — не дубли). "
+    "Объединяй, только если главный объект/тема действительно совпадает. "
+    "В сомнении не объединяй. "
+    "Верни только JSON: "
+    '{"duplicate_groups":[{"indices":[1,2,3],"reason":"кратко по-русски"}]}; '
+    "indices — номера фото (1-based), минимум 2; "
+    'если дублей нет: {"duplicate_groups":[]}.'
 )
 
 
@@ -162,29 +159,27 @@ def build_request_body(jpeg, model=DEFAULT_MODEL, use_json_format=True):
 
 
 def build_review_body(
-    jpeg, tile_meta="", model=DEFAULT_MODEL, use_json_format=True
+    jpegs, tile_meta="", model=DEFAULT_MODEL, use_json_format=True
 ):
-    """Собрать тело запроса семантического ревью контактного листа."""
-    b64 = base64.b64encode(jpeg).decode("ascii")
+    """Собрать тело запроса семантического ревью набора отдельных фото."""
     text = _REVIEW_USER_PROMPT
     if tile_meta:
-        text = text + "\n\nОписание плиток:\n" + tile_meta
+        text = text + "\n\nМетаданные фото:\n" + tile_meta
+    content = [{"type": "text", "text": text}]
+    for index, jpeg in enumerate(jpegs, 1):
+        b64 = base64.b64encode(jpeg).decode("ascii")
+        content.append({"type": "text", "text": "Фото %d" % index})
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64," + b64},
+            }
+        )
     body = {
         "model": model,
         "messages": [
             {"role": "system", "content": _REVIEW_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": text},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": "data:image/jpeg;base64," + b64
-                        },
-                    },
-                ],
-            },
+            {"role": "user", "content": content},
         ],
     }
     if use_json_format:
@@ -572,7 +567,7 @@ def call_vlm(
 
 
 def call_vlm_review(
-    jpeg,
+    jpegs,
     *,
     tile_meta="",
     api_key,
@@ -583,10 +578,10 @@ def call_vlm_review(
     sleep=time.sleep,
     opener=urllib.request.urlopen,
 ):
-    """Отправить контактный лист на семантическое ревью, вернуть группы."""
+    """Отправить отдельные фото на семантическое ревью, вернуть группы."""
     def build_body(model_name, use_json_format):
         return build_review_body(
-            jpeg,
+            jpegs,
             tile_meta=tile_meta,
             model=model_name,
             use_json_format=use_json_format,

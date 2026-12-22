@@ -1,72 +1,30 @@
-"""Семантическая дедупликация подборки: контактный лист и разрешение групп."""
+"""Семантическая дедупликация подборки: подготовка изображений и групп."""
 
 import hashlib
-import io
 import json
-import math
 import os
 from datetime import datetime
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from album_vlm import prepare_image_bytes
 
-REVIEW_TILE = 288
-REVIEW_COLS = 5
-
-_BACKGROUND = (235, 235, 235)
-_THUMB_MARGIN = 16
+REVIEW_IMAGE_SIZE = 768
 
 
-def _load_font(size=40):
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
+def build_review_images(photos, image_size=REVIEW_IMAGE_SIZE):
+    """Подготовить отдельные JPEG-изображения кандидатов для ревью."""
+    images = []
+    for photo in photos:
+        jpeg, _image_hash = prepare_image_bytes(photo["path"], image_size)
+        images.append(jpeg)
+    return images
 
 
-def build_review_sheet(photos, tile=REVIEW_TILE, cols=REVIEW_COLS):
-    """Собрать контактный лист с пронумерованными плитками в JPEG-байты."""
-    photos = list(photos)
-    tile = max(1, int(tile))
-    cols = max(1, int(cols))
-    count = len(photos)
-    rows = max(1, int(math.ceil(count / float(cols)))) if count else 1
-    sheet = Image.new("RGB", (cols * tile, rows * tile), _BACKGROUND)
-    draw = ImageDraw.Draw(sheet)
-    font = _load_font(40)
-    inner = max(1, tile - _THUMB_MARGIN)
-
-    for index, photo in enumerate(photos):
-        path = photo["path"]
-        with Image.open(path) as img:
-            fixed = ImageOps.exif_transpose(img)
-            rgb = fixed.convert("RGB")
-        rgb.thumbnail((inner, inner))
-        col = index % cols
-        row = index // cols
-        offset_x = col * tile + (tile - rgb.width) // 2
-        offset_y = row * tile + (tile - rgb.height) // 2
-        sheet.paste(rgb, (offset_x, offset_y))
-
-        label = str(index + 1)
-        text_x = col * tile + 6
-        text_y = row * tile + 4
-        try:
-            bbox = draw.textbbox((text_x, text_y), label, font=font)
-        except Exception:
-            bbox = (text_x, text_y, text_x + tile // 2, text_y + tile // 4)
-        draw.rectangle(
-            (bbox[0] - 4, bbox[1] - 3, bbox[2] + 4, bbox[3] + 3),
-            fill=(0, 0, 0),
-        )
-        draw.text((text_x, text_y), label, font=font, fill=(255, 255, 255))
-
-    buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=82)
-    return buf.getvalue()
+def _one_line(value):
+    return str(value).replace("\r", " ").replace("\n", " ")
 
 
 def tile_metadata(photos):
-    """Текстовое описание плиток для промпта ревью."""
+    """Текстовое описание фото для промпта ревью."""
     lines = []
     for index, photo in enumerate(photos, 1):
         taken_at = photo.get("taken_at")
@@ -77,9 +35,9 @@ def tile_metadata(photos):
                 time_text = datetime.fromtimestamp(taken_at).strftime("%H:%M")
             except (TypeError, ValueError, OSError, OverflowError):
                 time_text = "--:--"
-        scene = photo.get("scene") or "other"
+        scene = _one_line(photo.get("scene") or "other")
         basename = os.path.basename(str(photo.get("path") or ""))
-        caption = photo.get("caption") or ""
+        caption = _one_line(photo.get("caption") or "")
         beauty = photo.get("beauty", 0)
         interest = photo.get("interest", 0)
         lines.append(
@@ -89,7 +47,9 @@ def tile_metadata(photos):
     return "\n".join(lines)
 
 
-def review_signature(photos, model, prompt_version):
+def review_signature(
+    photos, model, prompt_version, image_size=REVIEW_IMAGE_SIZE
+):
     """Детерминированная подпись набора кандидатов для кеша ревью."""
     files = []
     for photo in photos:
@@ -106,7 +66,7 @@ def review_signature(photos, model, prompt_version):
         "photos": files,
         "model": model,
         "prompt_version": prompt_version,
-        "tile": REVIEW_TILE,
+        "image_size": image_size,
     }
     text = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")

@@ -9,7 +9,8 @@ from datetime import datetime
 from album_report import estimate_cost, write_outputs
 from album_select import score_photo, select_best, series_cluster
 from album_semantic import (
-    build_review_sheet,
+    REVIEW_IMAGE_SIZE,
+    build_review_images,
     resolve_duplicate_groups,
     review_signature,
     tile_metadata,
@@ -281,10 +282,10 @@ def build_album(
             resolved_base = base_url
 
             def review_fn(
-                jpeg, tile_meta, _key=resolved_key, _base=resolved_base
+                jpegs, tile_meta, _key=resolved_key, _base=resolved_base
             ):
                 return call_vlm_review(
-                    jpeg,
+                    jpegs,
                     tile_meta=tile_meta,
                     api_key=_key,
                     base_url=_base,
@@ -296,7 +297,9 @@ def build_album(
 
     os.makedirs(output_dir, exist_ok=True)
     review_cache_path = os.path.join(output_dir, REVIEW_CACHE_FILE)
-    review_cache = _load_review_cache(review_cache_path)
+    review_cache = (
+        _load_review_cache(review_cache_path) if semantic_enabled else {}
+    )
     header = {
         "model": model,
         "prompt_version": PROMPT_VERSION,
@@ -563,16 +566,19 @@ def build_album(
         if len(candidates) < 2:
             break
         signature = review_signature(
-            candidates, model, REVIEW_PROMPT_VERSION
+            candidates,
+            model,
+            REVIEW_PROMPT_VERSION,
+            image_size=REVIEW_IMAGE_SIZE,
         )
         cached_entry = None if refresh else review_cache.get(signature)
         if cached_entry is not None:
             review_groups = list(cached_entry.get("groups") or [])
         else:
             try:
-                jpeg = build_review_sheet(candidates)
+                jpegs = build_review_images(candidates)
                 meta = tile_metadata(candidates)
-                review_result = review_fn(jpeg, meta)
+                review_result = review_fn(jpegs, meta)
                 if not isinstance(review_result, dict):
                     raise VlmError(
                         "Некорректный результат семантического ревью"

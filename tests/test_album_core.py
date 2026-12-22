@@ -754,9 +754,14 @@ class SemanticDedupTest(unittest.TestCase):
     def test_duplicate_suppressed_replacement_and_warning(self):
         self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"])
         metas = []
+        jpeg_sets = []
 
-        def review(jpeg, meta):
+        def review(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
+            self.assertTrue(all(isinstance(item, bytes) for item in jpegs))
+            self.assertEqual(len(jpegs), len(meta.splitlines()))
             metas.append(meta)
+            jpeg_sets.append(jpegs)
             if len(metas) == 1:
                 return {
                     "groups": [{"indices": [1, 2], "reason": "один человек"}],
@@ -776,6 +781,8 @@ class SemanticDedupTest(unittest.TestCase):
         )
         self.assertNotIn("error", result)
         self.assertEqual(len(metas), 2)
+        self.assertEqual(len(jpeg_sets[0]), len(_tile_names(metas[0])))
+        self.assertGreaterEqual(len(jpeg_sets[0]), 2)
         first_names = _tile_names(metas[0])
         suppressed = first_names[1]
         kept = first_names[2]
@@ -797,7 +804,10 @@ class SemanticDedupTest(unittest.TestCase):
     def test_review_cache_reused_and_refresh_requeries(self):
         self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
 
-        def empty_review(jpeg, meta):
+        def empty_review(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
+            self.assertEqual(len(jpegs), len(meta.splitlines()))
+            self.assertTrue(all(isinstance(item, bytes) for item in jpegs))
             return {
                 "groups": [],
                 "usage": {"prompt_tokens": 7, "completion_tokens": 3},
@@ -820,7 +830,8 @@ class SemanticDedupTest(unittest.TestCase):
 
         calls = []
 
-        def counting_review(jpeg, meta):
+        def counting_review(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
             calls.append(meta)
             return {
                 "groups": [],
@@ -861,7 +872,8 @@ class SemanticDedupTest(unittest.TestCase):
         self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
         calls = []
 
-        def failing_review(jpeg, meta):
+        def failing_review(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
             calls.append(meta)
             raise VlmError("модель недоступна")
 
@@ -884,7 +896,8 @@ class SemanticDedupTest(unittest.TestCase):
     def test_fatal_vlm_error_returns_fatal_and_keeps_analysis_cache(self):
         self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
 
-        def fatal_review(jpeg, meta):
+        def fatal_review(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
             raise FatalVlmError("HTTP 401: unauthorized")
 
         result = self._run(
@@ -906,7 +919,8 @@ class SemanticDedupTest(unittest.TestCase):
     def test_review_usage_added_to_tokens_and_cost(self):
         self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
 
-        def review(jpeg, meta):
+        def review(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
             return {
                 "groups": [],
                 "usage": {"prompt_tokens": 1000, "completion_tokens": 200},
@@ -937,7 +951,8 @@ class SemanticDedupTest(unittest.TestCase):
         )
         calls = []
 
-        def always_dup(jpeg, meta):
+        def always_dup(jpegs, meta):
+            self.assertIsInstance(jpegs, list)
             calls.append(meta)
             return {
                 "groups": [{"indices": [1, 2], "reason": "дубль"}],

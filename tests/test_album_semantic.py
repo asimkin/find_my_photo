@@ -24,53 +24,62 @@ def _photo(name, **extra):
     return data
 
 
-class BuildReviewSheetTest(unittest.TestCase):
+class BuildReviewImagesTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = self._tmp.name
 
-    def _paths(self, count):
+    def _paths(self, count, size=(64, 48)):
         paths = []
         for index in range(count):
             path = os.path.join(self.root, "img_%02d.jpg" % index)
-            _make_jpeg(path, color=(index * 20 % 256, 80, 120))
+            color = (220, 20, 20) if index % 2 == 0 else (20, 20, 220)
+            _make_jpeg(path, size=size, color=color)
             paths.append(path)
         return paths
 
-    def test_single_photo_dimensions(self):
+    def test_single_photo_returns_jpeg_list(self):
         photos = [{"path": p} for p in self._paths(1)]
-        data = S.build_review_sheet(photos)
-        self.assertIsInstance(data, bytes)
-        self.assertTrue(data.startswith(b"\xff\xd8"))
-        with Image.open(io.BytesIO(data)) as out:
+        images = S.build_review_images(photos)
+        self.assertIsInstance(images, list)
+        self.assertEqual(len(images), 1)
+        self.assertIsInstance(images[0], bytes)
+        self.assertTrue(images[0].startswith(b"\xff\xd8"))
+        with Image.open(io.BytesIO(images[0])) as out:
             self.assertEqual(out.format, "JPEG")
-            self.assertEqual(
-                out.size,
-                (S.REVIEW_COLS * S.REVIEW_TILE, 1 * S.REVIEW_TILE),
-            )
 
-    def test_seven_photos_dimensions(self):
+    def test_seven_photos_preserve_order(self):
         photos = [{"path": p} for p in self._paths(7)]
-        data = S.build_review_sheet(photos)
-        rows = 2
-        with Image.open(io.BytesIO(data)) as out:
-            self.assertEqual(out.format, "JPEG")
-            self.assertEqual(
-                out.size,
-                (S.REVIEW_COLS * S.REVIEW_TILE, rows * S.REVIEW_TILE),
-            )
+        images = S.build_review_images(photos)
+        self.assertEqual(len(images), 7)
+        for index, data in enumerate(images):
+            self.assertIsInstance(data, bytes)
+            self.assertTrue(data.startswith(b"\xff\xd8"))
+            with Image.open(io.BytesIO(data)) as out:
+                self.assertEqual(out.format, "JPEG")
+                rgb = out.convert("RGB").getpixel((5, 5))
+            if index % 2 == 0:
+                self.assertGreater(rgb[0], rgb[2])
+            else:
+                self.assertGreater(rgb[2], rgb[0])
 
-    def test_custom_tile_and_cols(self):
-        photos = [{"path": p} for p in self._paths(3)]
-        data = S.build_review_sheet(photos, tile=120, cols=2)
-        with Image.open(io.BytesIO(data)) as out:
-            self.assertEqual(out.size, (2 * 120, 2 * 120))
+    def test_default_image_size_limits_long_side(self):
+        paths = self._paths(2, size=(1200, 900))
+        photos = [{"path": p} for p in paths]
+        images = S.build_review_images(photos)
+        for data in images:
+            with Image.open(io.BytesIO(data)) as out:
+                self.assertEqual(max(out.size), S.REVIEW_IMAGE_SIZE)
+        custom = S.build_review_images(photos, image_size=320)
+        for data in custom:
+            with Image.open(io.BytesIO(data)) as out:
+                self.assertEqual(max(out.size), 320)
 
     def test_missing_file_raises_oserror(self):
         photos = [{"path": os.path.join(self.root, "missing.jpg")}]
         with self.assertRaises(OSError):
-            S.build_review_sheet(photos)
+            S.build_review_images(photos)
 
 
 class TileMetadataTest(unittest.TestCase):
@@ -113,6 +122,25 @@ class TileMetadataTest(unittest.TestCase):
             "1. --:--, other, c.jpg, «» (b=0, i=0)",
         )
 
+    def test_newlines_in_caption_and_scene_sanitized(self):
+        stamp = datetime(2026, 11, 20, 18, 28, 0).timestamp()
+        photos = [
+            {
+                "path": "/tmp/photos/a.jpg",
+                "taken_at": stamp,
+                "scene": "people\nstage",
+                "caption": "Люди\nв зале\r\nутром",
+                "beauty": 8,
+                "interest": 7,
+            }
+        ]
+        meta = S.tile_metadata(photos)
+        self.assertEqual(len(meta.splitlines()), 1)
+        self.assertEqual(
+            meta,
+            "1. 18:28, people stage, a.jpg, «Люди в зале  утром» (b=8, i=7)",
+        )
+
 
 class ReviewSignatureTest(unittest.TestCase):
     def setUp(self):
@@ -143,10 +171,22 @@ class ReviewSignatureTest(unittest.TestCase):
             S.review_signature(other, "m1", "v1"),
         )
 
-    def test_changes_with_model_prompt_version_and_file(self):
+    def test_changes_with_model_prompt_version_image_size_and_file(self):
         base = S.review_signature(self.photos, "m1", "v1")
         self.assertNotEqual(base, S.review_signature(self.photos, "m2", "v1"))
         self.assertNotEqual(base, S.review_signature(self.photos, "m1", "v2"))
+        self.assertNotEqual(
+            base, S.review_signature(self.photos, "m1", "v1", image_size=512)
+        )
+        self.assertEqual(
+            base,
+            S.review_signature(
+                self.photos,
+                "m1",
+                "v1",
+                image_size=S.REVIEW_IMAGE_SIZE,
+            ),
+        )
 
         _make_jpeg(self.path, color=(10, 20, 30))
         self.assertNotEqual(base, S.review_signature(self.photos, "m1", "v1"))

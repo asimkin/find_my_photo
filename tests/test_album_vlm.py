@@ -373,32 +373,49 @@ class HttpTest(unittest.TestCase):
 
 
 class ReviewBodyTest(unittest.TestCase):
-    def test_body_has_no_temperature_and_includes_meta_and_image(self):
+    def test_body_has_no_temperature_and_includes_meta_and_images(self):
         body = V.build_review_body(
-            b"jpeg-bytes", tile_meta="1. 10:00, people, a.jpg"
+            [b"jpeg-a", b"jpeg-b"], tile_meta="1. 10:00, people, a.jpg"
         )
         self.assertEqual(body["model"], V.DEFAULT_MODEL)
         self.assertNotIn("temperature", body)
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertEqual(body["messages"][0]["role"], "system")
+        self.assertEqual(
+            body["messages"][0]["content"],
+            "Ты эксперт-фотограф. Отвечай только JSON.",
+        )
         user = body["messages"][1]
         self.assertEqual(user["role"], "user")
-        text = user["content"][0]["text"]
+        content = user["content"]
+        self.assertEqual(len(content), 5)
+        text = content[0]["text"]
+        self.assertIn("главному объекту/теме", text)
         self.assertIn("duplicate_groups", text)
         self.assertIn("1. 10:00, people, a.jpg", text)
+        self.assertIn("Метаданные фото:", text)
+        self.assertEqual(content[1], {"type": "text", "text": "Фото 1"})
         self.assertEqual(
-            user["content"][1]["image_url"]["url"],
+            content[2]["image_url"]["url"],
             "data:image/jpeg;base64,"
-            + __import__("base64").b64encode(b"jpeg-bytes").decode("ascii"),
+            + __import__("base64").b64encode(b"jpeg-a").decode("ascii"),
+        )
+        self.assertEqual(content[3], {"type": "text", "text": "Фото 2"})
+        self.assertEqual(
+            content[4]["image_url"]["url"],
+            "data:image/jpeg;base64,"
+            + __import__("base64").b64encode(b"jpeg-b").decode("ascii"),
         )
 
-    def test_body_without_json_format(self):
+    def test_body_without_json_format_and_meta(self):
         body = V.build_review_body(
-            b"jpeg", model="other-model", use_json_format=False
+            [b"jpeg"], model="other-model", use_json_format=False
         )
         self.assertEqual(body["model"], "other-model")
         self.assertNotIn("response_format", body)
         self.assertNotIn("temperature", body)
+        text = body["messages"][1]["content"][0]["text"]
+        self.assertNotIn("Метаданные фото:", text)
 
 
 class ParseReviewResponseTest(unittest.TestCase):
@@ -512,7 +529,7 @@ class ParseReviewResponseTest(unittest.TestCase):
 class CallVlmReviewTest(unittest.TestCase):
     def _call(self, fake, sleeps, **kw):
         return V.call_vlm_review(
-            b"jpeg-bytes",
+            [b"jpeg-a", b"jpeg-b"],
             tile_meta="1. 10:00, people, a.jpg",
             api_key="review-key-123",
             opener=fake,
@@ -547,9 +564,10 @@ class CallVlmReviewTest(unittest.TestCase):
         self.assertEqual(fake.timeouts, [120])
         body = self._body(fake.requests[0])
         self.assertNotIn("temperature", body)
-        self.assertIn(
-            "duplicate_groups", body["messages"][1]["content"][0]["text"]
-        )
+        content = body["messages"][1]["content"]
+        self.assertIn("duplicate_groups", content[0]["text"])
+        self.assertEqual(content[1], {"type": "text", "text": "Фото 1"})
+        self.assertEqual(content[3], {"type": "text", "text": "Фото 2"})
 
     def test_401_fatal_no_retry(self):
         sleeps = []
@@ -613,7 +631,7 @@ class CallVlmReviewTest(unittest.TestCase):
         fake = FakeOpener([_http_error(401, "denied for " + api_key)])
         with self.assertRaises(V.FatalVlmError) as cm:
             V.call_vlm_review(
-                b"jpeg",
+                [b"jpeg"],
                 api_key=api_key,
                 opener=fake,
                 sleep=lambda s: None,
