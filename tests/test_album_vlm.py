@@ -372,5 +372,255 @@ class HttpTest(unittest.TestCase):
         self.assertNotIn(api_key, str(cm.exception))
 
 
+class ReviewBodyTest(unittest.TestCase):
+    def test_body_has_no_temperature_and_includes_meta_and_image(self):
+        body = V.build_review_body(
+            b"jpeg-bytes", tile_meta="1. 10:00, people, a.jpg"
+        )
+        self.assertEqual(body["model"], V.DEFAULT_MODEL)
+        self.assertNotIn("temperature", body)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertEqual(body["messages"][0]["role"], "system")
+        user = body["messages"][1]
+        self.assertEqual(user["role"], "user")
+        text = user["content"][0]["text"]
+        self.assertIn("duplicate_groups", text)
+        self.assertIn("1. 10:00, people, a.jpg", text)
+        self.assertEqual(
+            user["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,"
+            + __import__("base64").b64encode(b"jpeg-bytes").decode("ascii"),
+        )
+
+    def test_body_without_json_format(self):
+        body = V.build_review_body(
+            b"jpeg", model="other-model", use_json_format=False
+        )
+        self.assertEqual(body["model"], "other-model")
+        self.assertNotIn("response_format", body)
+        self.assertNotIn("temperature", body)
+
+
+class ParseReviewResponseTest(unittest.TestCase):
+    def test_valid_and_empty(self):
+        content = json.dumps(
+            {
+                "duplicate_groups": [
+                    {"indices": [1, 2], "reason": " один человек "},
+                    {"indices": [3, 4, 5], "reason": "стол"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        parsed = V.parse_review_response(content)
+        self.assertEqual(
+            parsed,
+            [
+                {"indices": [1, 2], "reason": "один человек"},
+                {"indices": [3, 4, 5], "reason": "стол"},
+            ],
+        )
+        self.assertEqual(
+            V.parse_review_response('{"duplicate_groups": []}'), []
+        )
+
+    def test_fenced_wrapper(self):
+        content = (
+            '```json\n{"duplicate_groups": [{"indices": [2, 1], '
+            '"reason": "дубль"}]}\n```'
+        )
+        self.assertEqual(
+            V.parse_review_response(content),
+            [{"indices": [2, 1], "reason": "дубль"}],
+        )
+
+    def test_bad_top_level_raises(self):
+        for content in (
+            "not json",
+            "[1, 2, 3]",
+            '"string"',
+            '{"groups": []}',
+            '{"duplicate_groups": {}}',
+            '{"duplicate_groups": "x"}',
+            "",
+            "   ",
+        ):
+            with self.assertRaises(V.VlmError):
+                V.parse_review_response(content)
+
+    def test_malformed_groups_skipped(self):
+        content = json.dumps(
+            {
+                "duplicate_groups": [
+                    "bad",
+                    {"indices": "1,2", "reason": "x"},
+                    {"indices": [1], "reason": "x"},
+                    {"indices": [1, 1], "reason": "x"},
+                    {"indices": [2, 3], "reason": 42},
+                ]
+            }
+        )
+        self.assertEqual(
+            V.parse_review_response(content),
+            [{"indices": [2, 3], "reason": ""}],
+        )
+
+    def test_indices_cleaned_and_deduplicated(self):
+        content = json.dumps(
+            {
+                "duplicate_groups": [
+                    {
+                        "indices": [2, "3", 2, 0, -5, True, 4.5, 1],
+                        "reason": "r",
+                    }
+                ]
+            }
+        )
+        self.assertEqual(
+            V.parse_review_response(content),
+            [{"indices": [2, 1], "reason": "r"}],
+        )
+
+    def test_reason_truncated(self):
+        content = json.dumps(
+            {
+                "duplicate_groups": [
+                    {"indices": [1, 2], "reason": "я" * 250},
+                    {"indices": [3, 4], "reason": None},
+                ]
+            }
+        )
+        parsed = V.parse_review_response(content)
+        self.assertEqual(len(parsed[0]["reason"]), 200)
+        self.assertEqual(parsed[1]["reason"], "")
+
+    def test_duplicate_sets_deduplicated(self):
+        content = json.dumps(
+            {
+                "duplicate_groups": [
+                    {"indices": [1, 2], "reason": "первый"},
+                    {"indices": [2, 1], "reason": "второй"},
+                ]
+            }
+        )
+        self.assertEqual(
+            V.parse_review_response(content),
+            [{"indices": [1, 2], "reason": "первый"}],
+        )
+
+
+class CallVlmReviewTest(unittest.TestCase):
+    def _call(self, fake, sleeps, **kw):
+        return V.call_vlm_review(
+            b"jpeg-bytes",
+            tile_meta="1. 10:00, people, a.jpg",
+            api_key="review-key-123",
+            opener=fake,
+            sleep=sleeps.append,
+            **kw,
+        )
+
+    def _body(self, req):
+        return json.loads(req.data.decode("utf-8"))
+
+    def test_success_and_usage(self):
+        sleeps = []
+        fake = FakeOpener(
+            [
+                _ok(
+                    _completion(
+                        '{"duplicate_groups":[{"indices":[1,2],"reason":"одно"}]}',
+                        {"prompt_tokens": 50, "completion_tokens": 10},
+                    )
+                )
+            ]
+        )
+        res = self._call(fake, sleeps)
+        self.assertEqual(
+            res,
+            {
+                "groups": [{"indices": [1, 2], "reason": "одно"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
+        )
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(fake.timeouts, [120])
+        body = self._body(fake.requests[0])
+        self.assertNotIn("temperature", body)
+        self.assertIn(
+            "duplicate_groups", body["messages"][1]["content"][0]["text"]
+        )
+
+    def test_401_fatal_no_retry(self):
+        sleeps = []
+        fake = FakeOpener([_http_error(401, "unauthorized")])
+        with self.assertRaises(V.FatalVlmError):
+            self._call(fake, sleeps)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_429_personal_key_fatal_no_retry(self):
+        sleeps = []
+        fake = FakeOpener(
+            [
+                _http_error(
+                    429,
+                    '{"error":"limit on your personal key has been exceeded"}',
+                    {"Retry-After": "5"},
+                )
+            ]
+        )
+        with self.assertRaises(V.FatalVlmError):
+            self._call(fake, sleeps)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_500_retries(self):
+        sleeps = []
+        fake = FakeOpener(
+            [
+                _http_error(500, "boom"),
+                _http_error(500, "boom"),
+                _ok(_completion('{"duplicate_groups": []}')),
+            ]
+        )
+        res = self._call(fake, sleeps)
+        self.assertEqual(res["groups"], [])
+        self.assertEqual(len(fake.requests), 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_bad_json_retried_once_then_vlm_error(self):
+        sleeps = []
+        fake = FakeOpener(
+            [
+                _ok(_completion("not json")),
+                _ok(_completion("still not json")),
+            ]
+        )
+        with self.assertRaises(V.VlmError) as cm:
+            self._call(fake, sleeps)
+        self.assertNotIsInstance(cm.exception, V.FatalVlmError)
+        self.assertEqual(len(fake.requests), 2)
+        second_msgs = self._body(fake.requests[1])["messages"]
+        self.assertGreater(
+            len(second_msgs),
+            len(self._body(fake.requests[0])["messages"]),
+        )
+        self.assertEqual(second_msgs[-1]["role"], "user")
+
+    def test_message_never_contains_key(self):
+        api_key = "review-key-123"
+        fake = FakeOpener([_http_error(401, "denied for " + api_key)])
+        with self.assertRaises(V.FatalVlmError) as cm:
+            V.call_vlm_review(
+                b"jpeg",
+                api_key=api_key,
+                opener=fake,
+                sleep=lambda s: None,
+            )
+        self.assertNotIn(api_key, str(cm.exception))
+        self.assertNotIn("Bearer", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

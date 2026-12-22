@@ -10,6 +10,7 @@ from unittest import mock
 from PIL import Image
 
 import album_core
+import album_report
 import album_vlm
 from album_vlm import FatalVlmError, VlmError
 
@@ -708,6 +709,281 @@ class BuildAlbumTest(unittest.TestCase):
         self.assertEqual(second_calls, [])
         self.assertEqual(second["total"], 3)
         self.assertEqual(second["cached"], 3)
+
+
+def _tile_names(meta):
+    """Разобрать tile_metadata -> {номер: basename}."""
+    result = {}
+    for line in meta.splitlines():
+        head, _sep, rest = line.partition(". ")
+        if not _sep:
+            continue
+        try:
+            number = int(head)
+        except ValueError:
+            continue
+        parts = rest.split(", ", 2)
+        if len(parts) < 3:
+            continue
+        result[number] = parts[2].split(", ", 1)[0]
+    return result
+
+
+class SemanticDedupTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.photos = os.path.join(self.root, "photos")
+        self.output = os.path.join(self.root, "album_picks")
+        os.makedirs(self.photos)
+        self.counter = 0
+
+    def _add_photos(self, names, start_hour=10, step_minutes=30):
+        for index, name in enumerate(names):
+            path = os.path.join(self.photos, name)
+            minute_total = start_hour * 60 + index * step_minutes
+            taken_at = datetime(
+                2026, 11, 20, minute_total // 60, minute_total % 60
+            )
+            _make_jpeg(path, seed=index + 1, taken_at=taken_at)
+
+    def _run(self, **kwargs):
+        return album_core.build_album(self.photos, **kwargs)
+
+    def test_duplicate_suppressed_replacement_and_warning(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"])
+        metas = []
+
+        def review(jpeg, meta):
+            metas.append(meta)
+            if len(metas) == 1:
+                return {
+                    "groups": [{"indices": [1, 2], "reason": "один человек"}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 5},
+                }
+            return {
+                "groups": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            }
+
+        result = self._run(
+            count=3,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=review,
+            workers=1,
+        )
+        self.assertNotIn("error", result)
+        self.assertEqual(len(metas), 2)
+        first_names = _tile_names(metas[0])
+        suppressed = first_names[1]
+        kept = first_names[2]
+        selected_names = [p["basename"] for p in result["selected"]]
+        self.assertEqual(len(selected_names), 3)
+        self.assertIn(kept, selected_names)
+        self.assertNotIn(suppressed, selected_names)
+        self.assertIn(
+            "семантический дубль: оставлен %s вместо %s "
+            "(один человек)" % (kept, suppressed),
+            result["warnings"],
+        )
+        self.assertEqual(len(result["semantic_groups"]), 1)
+        self.assertEqual(
+            [g["kept"] for g in result["semantic_groups"]],
+            [os.path.join(self.photos, kept)],
+        )
+
+    def test_review_cache_reused_and_refresh_requeries(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+
+        def empty_review(jpeg, meta):
+            return {
+                "groups": [],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+            }
+
+        first = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=empty_review,
+            workers=1,
+        )
+        self.assertNotIn("error", first)
+        cache_path = os.path.join(self.output, "dedup_review.json")
+        self.assertTrue(os.path.isfile(cache_path))
+        with open(cache_path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        self.assertIn("signatures", cached)
+        self.assertEqual(len(cached["signatures"]), 1)
+
+        calls = []
+
+        def counting_review(jpeg, meta):
+            calls.append(meta)
+            return {
+                "groups": [],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            }
+
+        second = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=counting_review,
+            workers=1,
+        )
+        self.assertNotIn("error", second)
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            [p["basename"] for p in second["selected"]],
+            [p["basename"] for p in first["selected"]],
+        )
+        self.assertEqual(second["tokens"], {"prompt": 0, "completion": 0})
+
+        third = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=counting_review,
+            workers=1,
+            refresh=True,
+        )
+        self.assertNotIn("error", third)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            third["tokens"],
+            {"prompt": 4 * 100 + 100, "completion": 4 * 20 + 50},
+        )
+
+    def test_vlm_error_warns_and_keeps_series_selection(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+        calls = []
+
+        def failing_review(jpeg, meta):
+            calls.append(meta)
+            raise VlmError("модель недоступна")
+
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=failing_review,
+            workers=1,
+        )
+        self.assertNotIn("error", result)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(result["selected"]), 2)
+        self.assertIn(
+            "семантическое ревью недоступно: модель недоступна",
+            result["warnings"],
+        )
+        self.assertEqual(result["semantic_groups"], [])
+
+    def test_fatal_vlm_error_returns_fatal_and_keeps_analysis_cache(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+
+        def fatal_review(jpeg, meta):
+            raise FatalVlmError("HTTP 401: unauthorized")
+
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=fatal_review,
+            workers=1,
+        )
+        self.assertEqual(result["error"], "fatal")
+        self.assertIn("401", result["message"])
+        _header, entries = self._cache_entries()
+        self.assertEqual(len(entries), 4)
+
+    def _cache_entries(self):
+        lines = _read_lines(os.path.join(self.output, album_core.CACHE_FILE))
+        return json.loads(lines[0]), [json.loads(line) for line in lines[1:]]
+
+    def test_review_usage_added_to_tokens_and_cost(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+
+        def review(jpeg, meta):
+            return {
+                "groups": [],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200},
+            }
+
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=review,
+            workers=1,
+        )
+        self.assertNotIn("error", result)
+        prompt = 4 * 100 + 1000
+        completion = 4 * 20 + 200
+        self.assertEqual(
+            result["tokens"], {"prompt": prompt, "completion": completion}
+        )
+        self.assertAlmostEqual(
+            result["cost"], album_report.estimate_cost(
+                album_core.DEFAULT_MODEL, prompt, completion
+            )
+        )
+
+    def test_max_review_passes_bounds_always_duplicate_review(self):
+        self._add_photos(
+            ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"]
+        )
+        calls = []
+
+        def always_dup(jpeg, meta):
+            calls.append(meta)
+            return {
+                "groups": [{"indices": [1, 2], "reason": "дубль"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }
+
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            review_fn=always_dup,
+            max_review_passes=2,
+            workers=1,
+        )
+        self.assertNotIn("error", result)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(result["selected"]), 2)
+        self.assertEqual(
+            sum(
+                1
+                for w in result["warnings"]
+                if w.startswith("семантический дубль:")
+            ),
+            2,
+        )
+
+    def test_custom_analyze_without_review_disables_semantics(self):
+        self._add_photos(["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+        result = self._run(
+            count=2,
+            output_dir=self.output,
+            analyze_fn=_make_fake_analyzer(),
+            workers=1,
+        )
+        self.assertNotIn("error", result)
+        self.assertEqual(result["semantic_groups"], [])
+        self.assertFalse(
+            os.path.exists(os.path.join(self.output, "dedup_review.json"))
+        )
+        self.assertFalse(
+            any(
+                w.startswith("семантический дубль")
+                or w.startswith("семантическое ревью")
+                for w in result["warnings"]
+            )
+        )
 
 
 if __name__ == "__main__":

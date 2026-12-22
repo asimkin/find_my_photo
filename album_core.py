@@ -8,12 +8,20 @@ from datetime import datetime
 
 from album_report import estimate_cost, write_outputs
 from album_select import score_photo, select_best, series_cluster
+from album_semantic import (
+    build_review_sheet,
+    resolve_duplicate_groups,
+    review_signature,
+    tile_metadata,
+)
 from album_vlm import (
     DEFAULT_MODEL,
     PROMPT_VERSION,
+    REVIEW_PROMPT_VERSION,
     FatalVlmError,
     VlmError,
     call_vlm,
+    call_vlm_review,
     prepare_image_bytes,
     read_exif_time,
     resolve_api_key,
@@ -23,6 +31,7 @@ from album_vlm import (
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp"}
 DEFAULT_OUTPUT_NAME = "album_picks"
 CACHE_FILE = "analysis.jsonl"
+REVIEW_CACHE_FILE = "dedup_review.json"
 FIND_RESULTS_DIR = "find_results"
 
 _MAX_CONSECUTIVE_FAILURES = 10
@@ -135,6 +144,46 @@ def _as_int(value):
         return 0
 
 
+def _load_review_cache(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    signatures = data.get("signatures")
+    if not isinstance(signatures, dict):
+        return {}
+    cache = {}
+    for signature, entry in signatures.items():
+        if not isinstance(signature, str) or not isinstance(entry, dict):
+            continue
+        groups = entry.get("groups")
+        if isinstance(groups, list):
+            cache[signature] = {"groups": groups}
+    return cache
+
+
+def _save_review_cache(path, cache):
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_path = path + ".tmp"
+    payload = {"signatures": cache}
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except (OSError, TypeError, ValueError):
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _prepare_cached(path, image_size):
     _jpeg, image_hash = prepare_image_bytes(path, image_size)
     return image_hash
@@ -171,6 +220,8 @@ def build_album(
     limit=None,
     analyze_fn=None,
     progress_callback=None,
+    review_fn=None,
+    max_review_passes=3,
 ):
     """Проанализировать фото, отобрать лучшие и записать результат."""
     started = time.monotonic()
@@ -207,6 +258,7 @@ def build_album(
                 for index in range(limit)
             ]
 
+    real_mode = analyze_fn is None
     if analyze_fn is None:
         if api_key is None:
             try:
@@ -222,7 +274,29 @@ def build_album(
                 jpeg, api_key=_key, base_url=_base, model=model
             )
 
+    semantic_enabled = False
+    if real_mode:
+        if review_fn is None:
+            resolved_key = api_key
+            resolved_base = base_url
+
+            def review_fn(
+                jpeg, tile_meta, _key=resolved_key, _base=resolved_base
+            ):
+                return call_vlm_review(
+                    jpeg,
+                    tile_meta=tile_meta,
+                    api_key=_key,
+                    base_url=_base,
+                    model=model,
+                )
+        semantic_enabled = True
+    elif review_fn is not None:
+        semantic_enabled = True
+
     os.makedirs(output_dir, exist_ok=True)
+    review_cache_path = os.path.join(output_dir, REVIEW_CACHE_FILE)
+    review_cache = _load_review_cache(review_cache_path)
     header = {
         "model": model,
         "prompt_version": PROMPT_VERSION,
@@ -470,9 +544,82 @@ def build_album(
         size = len(group)
         cluster_sizes[size] = cluster_sizes.get(size, 0) + 1
 
-    selection = select_best(
-        records, count=count, time_reliable=time_reliable
-    )
+    max_passes = max(0, int(max_review_passes or 0))
+    suppressed_paths = set()
+    semantic_groups = []
+    selection = None
+    for iteration in range(max_passes + 1):
+        active = [
+            record
+            for record in records
+            if record["path"] not in suppressed_paths
+        ]
+        selection = select_best(
+            active, count=count, time_reliable=time_reliable
+        )
+        if not semantic_enabled or iteration >= max_passes:
+            break
+        candidates = list(selection["selected"]) + list(selection["reserve"])
+        if len(candidates) < 2:
+            break
+        signature = review_signature(
+            candidates, model, REVIEW_PROMPT_VERSION
+        )
+        cached_entry = None if refresh else review_cache.get(signature)
+        if cached_entry is not None:
+            review_groups = list(cached_entry.get("groups") or [])
+        else:
+            try:
+                jpeg = build_review_sheet(candidates)
+                meta = tile_metadata(candidates)
+                review_result = review_fn(jpeg, meta)
+                if not isinstance(review_result, dict):
+                    raise VlmError(
+                        "Некорректный результат семантического ревью"
+                    )
+                review_groups = review_result.get("groups")
+                if not isinstance(review_groups, list):
+                    raise VlmError(
+                        "Некорректный список групп семантического ревью"
+                    )
+                usage = review_result.get("usage") or {}
+                tokens_prompt += _as_int(usage.get("prompt_tokens"))
+                tokens_completion += _as_int(usage.get("completion_tokens"))
+            except FatalVlmError as exc:
+                return {"error": "fatal", "message": str(exc)}
+            except (VlmError, OSError) as exc:
+                message = str(exc) or exc.__class__.__name__
+                warnings.append(
+                    "семантическое ревью недоступно: %s" % message
+                )
+                break
+            review_cache[signature] = {"groups": review_groups}
+            try:
+                _save_review_cache(review_cache_path, review_cache)
+            except (OSError, TypeError, ValueError) as exc:
+                warning = "не удалось записать кеш ревью: %s" % (
+                    str(exc) or exc.__class__.__name__
+                )
+                if warning not in warnings:
+                    warnings.append(warning)
+        resolved = resolve_duplicate_groups(candidates, review_groups)
+        if not resolved["suppressed"]:
+            break
+        for group in resolved["groups"]:
+            kept_base = os.path.basename(group["kept"])
+            suppressed_bases = ", ".join(
+                os.path.basename(path) for path in group["suppressed"]
+            )
+            line = "семантический дубль: оставлен %s вместо %s" % (
+                kept_base,
+                suppressed_bases,
+            )
+            if group.get("reason"):
+                line += " (%s)" % group["reason"]
+            warnings.append(line)
+        semantic_groups.extend(resolved["groups"])
+        suppressed_paths.update(resolved["suppressed"])
+
     selected = selection["selected"]
     reserve = selection["reserve"]
     reasons = selection["reasons"]
@@ -528,4 +675,5 @@ def build_album(
         "warnings": warnings,
         "clusters": cluster_sizes,
         "time_range": time_range,
+        "semantic_groups": semantic_groups,
     }

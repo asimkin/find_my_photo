@@ -23,6 +23,8 @@ ANALYSIS_REPLY = {
     "issues": [],
 }
 
+REVIEW_REPLY = {"duplicate_groups": []}
+
 
 def _make_jpeg(path, seed=0, taken_at=None, shape=(64, 48)):
     """Синтетический JPEG с уникальным узором и опциональным EXIF-временем."""
@@ -47,10 +49,11 @@ def _make_jpeg(path, seed=0, taken_at=None, shape=(64, 48)):
 class _FakeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        reply = REVIEW_REPLY if "duplicate_groups" in raw else ANALYSIS_REPLY
         payload = {
             "choices": [
-                {"message": {"content": json.dumps(ANALYSIS_REPLY, ensure_ascii=False)}}
+                {"message": {"content": json.dumps(reply, ensure_ascii=False)}}
             ],
             "usage": {"prompt_tokens": 100, "completion_tokens": 20},
         }

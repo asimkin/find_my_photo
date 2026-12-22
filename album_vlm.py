@@ -17,6 +17,7 @@ from album_select import VALID_ISSUES, VALID_SCENES, dhash64
 DEFAULT_MODEL = "gpt-6-luna"
 DEFAULT_BASE_URL = "https://ai-proxy.vk.team/v1"
 PROMPT_VERSION = "v1"
+REVIEW_PROMPT_VERSION = "v1"
 MODEL_PRICES = {"gpt-6-luna": (0.10, 0.50)}
 
 VALID_QUALITIES = ("good", "ok", "bad")
@@ -50,6 +51,29 @@ _CLARIFY_PROMPT = (
     "Предыдущий ответ не удалось разобрать как корректный JSON по схеме. "
     "Верни ТОЛЬКО валидный JSON-объект строго по указанной схеме, "
     "без markdown-обёртки и пояснений."
+)
+
+_REVIEW_SYSTEM_PROMPT = (
+    "Ты эксперт-фотограф. Сравниваешь кадры с мероприятий и находишь "
+    "семантические дубли. Отвечай ТОЛЬКО валидным JSON-объектом без "
+    "markdown-обёртки и пояснений."
+)
+
+_REVIEW_USER_PROMPT = (
+    "На изображении — контактный лист с пронумерованными плитками 1..N.\n"
+    "Найди группы фотографий, которые по сути одинаковые: один и тот же "
+    "человек или одни и те же люди в той же сцене, одна и та же "
+    "активность, стол, выступление или момент, даже если кадры сняты с "
+    "другого ракурса, другой камерой или в другое время.\n"
+    "НЕ объединяй просто фотографии одной категории: два разных спикера, "
+    "разные люди за разными столами — не дубли.\n"
+    "В сомнении не объединяй.\n"
+    "Верни строго JSON-объект по схеме:\n"
+    "{\n"
+    '  "duplicate_groups": [{"indices": [1, 2, 3], "reason": "кратко по-русски"}]\n'
+    "}\n"
+    "indices — номера плиток (1-based), минимум 2 элемента в группе. "
+    'Если дублей нет — {"duplicate_groups": []}.'
 )
 
 
@@ -127,6 +151,37 @@ def build_request_body(jpeg, model=DEFAULT_MODEL, use_json_format=True):
                     {
                         "type": "image_url",
                         "image_url": {"url": "data:image/jpeg;base64," + b64},
+                    },
+                ],
+            },
+        ],
+    }
+    if use_json_format:
+        body["response_format"] = {"type": "json_object"}
+    return body
+
+
+def build_review_body(
+    jpeg, tile_meta="", model=DEFAULT_MODEL, use_json_format=True
+):
+    """Собрать тело запроса семантического ревью контактного листа."""
+    b64 = base64.b64encode(jpeg).decode("ascii")
+    text = _REVIEW_USER_PROMPT
+    if tile_meta:
+        text = text + "\n\nОписание плиток:\n" + tile_meta
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _REVIEW_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/jpeg;base64," + b64
+                        },
                     },
                 ],
             },
@@ -247,6 +302,53 @@ def parse_analysis_response(content):
     }
 
 
+def parse_review_response(content):
+    """Разобрать ответ модели со списком групп семантических дублей."""
+    if not isinstance(content, str) or not content.strip():
+        raise VlmError("Пустой ответ модели")
+    raw = _extract_json_object(content)
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise VlmError("Невалидный JSON в ответе модели: %s" % exc)
+    if not isinstance(data, dict):
+        raise VlmError("Ответ модели не является JSON-объектом")
+    if "duplicate_groups" not in data:
+        raise VlmError("В ответе модели нет поля duplicate_groups")
+    raw_groups = data.get("duplicate_groups")
+    if not isinstance(raw_groups, (list, tuple)):
+        raise VlmError("Поле duplicate_groups в ответе модели не является списком")
+
+    groups = []
+    seen = set()
+    for item in raw_groups:
+        if not isinstance(item, dict):
+            continue
+        raw_indices = item.get("indices")
+        if not isinstance(raw_indices, (list, tuple)):
+            continue
+        indices = []
+        for value in raw_indices:
+            if isinstance(value, bool) or not isinstance(value, int):
+                continue
+            if value < 1:
+                continue
+            if value not in indices:
+                indices.append(value)
+        if len(indices) < 2:
+            continue
+        key = tuple(sorted(indices))
+        if key in seen:
+            continue
+        seen.add(key)
+        reason = item.get("reason")
+        if not isinstance(reason, str):
+            reason = ""
+        reason = reason.strip()[:MAX_CAPTION_LEN]
+        groups.append({"indices": indices, "reason": reason})
+    return groups
+
+
 def _sanitize(text, api_key):
     if api_key:
         text = text.replace(api_key, "***")
@@ -326,8 +428,9 @@ def _extract_usage(data):
     }
 
 
-def call_vlm(
-    jpeg,
+def _chat_completion(
+    build_body,
+    parse_content,
     *,
     api_key,
     base_url=None,
@@ -337,7 +440,7 @@ def call_vlm(
     sleep=time.sleep,
     opener=urllib.request.urlopen,
 ):
-    """Отправить JPEG в модель, вернуть разобранный анализ и usage."""
+    """Общий транспорт /chat/completions: ретраи, фолбэк и разбор ответа."""
     if not api_key or not str(api_key).strip():
         raise FatalVlmError("Не задан API-ключ")
     api_key = str(api_key)
@@ -361,9 +464,7 @@ def call_vlm(
         sleep(_backoff_delay(retryable_failures))
 
     while True:
-        body = build_request_body(
-            jpeg, model=model, use_json_format=use_json_format
-        )
+        body = build_body(model, use_json_format)
         if extra_messages:
             body["messages"].extend(extra_messages)
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -427,7 +528,7 @@ def call_vlm(
         try:
             if content is None:
                 raise VlmError("В ответе модели нет текста content")
-            analysis = parse_analysis_response(content)
+            parsed = parse_content(content)
         except VlmError:
             if parse_retried:
                 raise
@@ -436,4 +537,70 @@ def call_vlm(
                 {"role": "user", "content": _CLARIFY_PROMPT}
             ]
             continue
-        return {"analysis": analysis, "usage": _extract_usage(data)}
+        return parsed, _extract_usage(data)
+
+
+def call_vlm(
+    jpeg,
+    *,
+    api_key,
+    base_url=None,
+    model=DEFAULT_MODEL,
+    timeout=60,
+    max_attempts=4,
+    sleep=time.sleep,
+    opener=urllib.request.urlopen,
+):
+    """Отправить JPEG в модель, вернуть разобранный анализ и usage."""
+    def build_body(model_name, use_json_format):
+        return build_request_body(
+            jpeg, model=model_name, use_json_format=use_json_format
+        )
+
+    analysis, usage = _chat_completion(
+        build_body,
+        parse_analysis_response,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        timeout=timeout,
+        max_attempts=max_attempts,
+        sleep=sleep,
+        opener=opener,
+    )
+    return {"analysis": analysis, "usage": usage}
+
+
+def call_vlm_review(
+    jpeg,
+    *,
+    tile_meta="",
+    api_key,
+    base_url=None,
+    model=DEFAULT_MODEL,
+    timeout=120,
+    max_attempts=4,
+    sleep=time.sleep,
+    opener=urllib.request.urlopen,
+):
+    """Отправить контактный лист на семантическое ревью, вернуть группы."""
+    def build_body(model_name, use_json_format):
+        return build_review_body(
+            jpeg,
+            tile_meta=tile_meta,
+            model=model_name,
+            use_json_format=use_json_format,
+        )
+
+    groups, usage = _chat_completion(
+        build_body,
+        parse_review_response,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        timeout=timeout,
+        max_attempts=max_attempts,
+        sleep=sleep,
+        opener=opener,
+    )
+    return {"groups": groups, "usage": usage}
