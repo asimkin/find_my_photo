@@ -299,6 +299,88 @@ class OutputTest(unittest.TestCase):
             full = os.path.join(self.output, *relative.split("/"))
             self.assertTrue(os.path.exists(full), relative)
 
+    def test_case_only_basenames_get_suffixes(self):
+        dir_1 = os.path.join(self.source, "day1")
+        dir_2 = os.path.join(self.source, "day2")
+        os.makedirs(dir_1)
+        os.makedirs(dir_2)
+        upper = _make_photo(dir_1, "X.jpg", self._ts(18))
+        lower = _make_photo(dir_2, "x.jpg", self._ts(19))
+        with open(upper["path"], "wb") as fh:
+            fh.write(b"upper")
+        with open(lower["path"], "wb") as fh:
+            fh.write(b"lower")
+        reserve_upper = _make_photo(
+            dir_1, "R.JPG", self._ts(20), reason=None
+        )
+        reserve_lower = _make_photo(
+            dir_2, "r.jpg", self._ts(21), reason=None
+        )
+        with open(reserve_upper["path"], "wb") as fh:
+            fh.write(b"reserve-upper")
+        with open(reserve_lower["path"], "wb") as fh:
+            fh.write(b"reserve-lower")
+        result = album_report.write_outputs(
+            self.output,
+            [lower, upper],
+            [reserve_upper, reserve_lower],
+            _make_meta(self.output),
+        )
+        expected = [
+            "X.jpg",
+            "x_2.jpg",
+            "reserve/R.JPG",
+            "reserve/r_2.jpg",
+        ]
+        self.assertEqual(result["manifest"], expected)
+        self.assertEqual(result["copied"], 2)
+        with open(os.path.join(self.output, "X.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), b"upper")
+        with open(os.path.join(self.output, "x_2.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), b"lower")
+        with open(
+            os.path.join(self.output, "reserve", "R.JPG"), "rb"
+        ) as fh:
+            self.assertEqual(fh.read(), b"reserve-upper")
+        with open(
+            os.path.join(self.output, "reserve", "r_2.jpg"), "rb"
+        ) as fh:
+            self.assertEqual(fh.read(), b"reserve-lower")
+        with open(
+            os.path.join(self.output, "album_manifest.json"),
+            "r",
+            encoding="utf-8",
+        ) as fh:
+            self.assertEqual(json.load(fh), expected)
+        with open(
+            os.path.join(self.output, "report.md"), "r", encoding="utf-8"
+        ) as fh:
+            report = fh.read()
+        self.assertIn("| 1 | X.jpg |", report)
+        self.assertIn("| 2 | x_2.jpg |", report)
+        with open(
+            os.path.join(self.output, "album.html"), "r", encoding="utf-8"
+        ) as fh:
+            page = fh.read()
+        srcs = re.findall(r'<img[^>]+src="([^"]+)"', page)
+        resolved = [urllib.parse.unquote(src) for src in srcs]
+        self.assertEqual(resolved, expected)
+        for relative in resolved:
+            full = os.path.join(self.output, *relative.split("/"))
+            self.assertTrue(os.path.exists(full), relative)
+
+    def test_selected_photo_named_reserve_avoids_folder_collision(self):
+        reserve_named = _make_photo(
+            self.source, "reserve", self._ts(18)
+        )
+        result = album_report.write_outputs(
+            self.output, [reserve_named], [], _make_meta(self.output)
+        )
+        self.assertEqual(result["manifest"], ["reserve_2"])
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.output, "reserve_2"))
+        )
+
     def test_second_run_removes_stale_reserve_and_keeps_unrelated(self):
         a = _make_photo(self.source, "a.jpg", self._ts(18))
         r1 = _make_photo(self.source, "res1.jpg", self._ts(19))

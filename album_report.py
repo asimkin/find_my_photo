@@ -43,22 +43,28 @@ def _photo_basename(photo):
     return str(basename)
 
 
-def _unique_names(photos, prefix=""):
-    """Вернуть имена копий без нумерации, разводя одинаковые basename суффиксами."""
+def _unique_names(photos, prefix="", reserved=()):
+    """Вернуть имена копий без нумерации, разводя одинаковые basename суффиксами.
+
+    Уникальность проверяется без учёта регистра: на NTFS (/mnt/c) имена,
+    отличающиеся только регистром, — это один и тот же файл.
+    """
     used = set()
+    used_lower = {name.lower() for name in reserved}
     names = []
     for photo in photos:
         basename = _photo_basename(photo)
         candidate = basename
-        if candidate in used:
+        if candidate.lower() in used_lower:
             stem, ext = os.path.splitext(basename)
             counter = 2
             while True:
                 candidate = "%s_%d%s" % (stem, counter, ext)
-                if candidate not in used:
+                if candidate.lower() not in used_lower:
                     break
                 counter += 1
         used.add(candidate)
+        used_lower.add(candidate.lower())
         names.append(prefix + candidate)
     return names
 
@@ -66,7 +72,7 @@ def _unique_names(photos, prefix=""):
 def _output_names(selected):
     """Вернуть имена копий (оригинальные basename) в хронологическом порядке."""
     ordered = _sorted_by_time(list(selected or []))
-    return ordered, _unique_names(ordered)
+    return ordered, _unique_names(ordered, reserved=("reserve",))
 
 
 def _reserve_names(reserve):
