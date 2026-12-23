@@ -6,16 +6,10 @@ from PIL import Image
 
 import compress_core
 
-
-def _make_noise_jpeg(path, shape=(800, 600), quality=95, exif=None):
-    """Синтетический шумный JPEG: плохо жмётся, поэтому всегда большой."""
-    width, height = shape
-    raw = os.urandom(width * height * 3)
-    img = Image.frombytes("RGB", shape, raw)
-    kwargs = {"format": "JPEG", "quality": quality}
-    if exif is not None:
-        kwargs["exif"] = exif
-    img.save(path, **kwargs)
+try:
+    from .compress_helpers import make_noise_jpeg as _make_noise_jpeg
+except ImportError:
+    from compress_helpers import make_noise_jpeg as _make_noise_jpeg
 
 
 class CompressJpegTest(unittest.TestCase):
@@ -66,15 +60,34 @@ class CompressJpegTest(unittest.TestCase):
         exif = Image.Exif()
         exif[36867] = "2026:12:11 20:15:00"
         exif[36868] = "2026:12:11 20:15:00"
-        _make_noise_jpeg(path, exif=exif)
+        icc = b"FAKE_ICC_PROFILE_FOR_TEST" * 8
+        img = Image.frombytes("RGB", (800, 600), os.urandom(800 * 600 * 3))
+        img.save(path, format="JPEG", quality=95, exif=exif, icc_profile=icc)
         self.assertGreater(os.path.getsize(path), 400_000)
 
         compress_core.compress_jpeg(path, 400_000)
 
-        with Image.open(path) as img:
-            saved = img.getexif()
+        with Image.open(path) as result_img:
+            saved = result_img.getexif()
             self.assertEqual(saved.get(36867), "2026:12:11 20:15:00")
             self.assertEqual(saved.get(36868), "2026:12:11 20:15:00")
+            self.assertEqual(result_img.info.get("icc_profile"), icc)
+
+    def test_converts_non_rgb_file_to_jpeg(self):
+        path = self._path("rgba_named.jpg")
+        img = Image.frombytes("RGBA", (800, 600), os.urandom(800 * 600 * 4))
+        img.save(path, format="PNG")
+        old_size = os.path.getsize(path)
+        target = 400_000
+        self.assertGreater(old_size, target)
+
+        result = compress_core.compress_jpeg(path, target)
+
+        self.assertFalse(result["skipped"])
+        self.assertLessEqual(os.path.getsize(path), target)
+        with Image.open(path) as saved:
+            self.assertEqual(saved.format, "JPEG")
+            self.assertEqual(saved.mode, "RGB")
 
     def test_downscales_when_quality_floor_is_not_enough(self):
         path = self._path("huge.jpg")
@@ -124,7 +137,7 @@ class CompressFolderTest(unittest.TestCase):
         self.assertEqual(result["failed"], 0)
         self.assertEqual(result["total_before"], before)
         self.assertEqual(result["total_after"], os.path.getsize(main_photo) + os.path.getsize(reserve_photo))
-        limit = int(0.4 * 1024 * 1024)
+        limit = int(0.4 * compress_core.BYTES_PER_MB)
         self.assertLessEqual(os.path.getsize(main_photo), limit)
         self.assertLessEqual(os.path.getsize(reserve_photo), limit)
 
@@ -147,7 +160,7 @@ class CompressFolderTest(unittest.TestCase):
         self.assertIn("broken.jpg", result["errors"][0]["path"])
         with open(broken, "rb") as f:
             self.assertEqual(f.read(), broken_before)
-        self.assertLessEqual(os.path.getsize(good), int(0.4 * 1024 * 1024))
+        self.assertLessEqual(os.path.getsize(good), int(0.4 * compress_core.BYTES_PER_MB))
 
     def test_missing_folder_raises_compress_error(self):
         with self.assertRaises(compress_core.CompressError):

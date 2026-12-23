@@ -7,6 +7,7 @@ import os
 from PIL import Image
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg"}
+BYTES_PER_MB = 1024 * 1024
 DEFAULT_MAX_SIZE_MB = 5
 DEFAULT_MIN_QUALITY = 40
 DEFAULT_MAX_QUALITY = 93
@@ -24,7 +25,10 @@ def _encode(work, quality, exif, icc):
         kwargs["exif"] = exif
     if icc:
         kwargs["icc_profile"] = icc
-    work.save(buf, **kwargs)
+    try:
+        work.save(buf, **kwargs)
+    except (OSError, ValueError) as exc:
+        raise CompressError("Не удалось сохранить JPEG: %s" % exc)
     return buf.getvalue()
 
 
@@ -64,6 +68,8 @@ def compress_jpeg(path, max_size_bytes, min_quality=DEFAULT_MIN_QUALITY,
     except Exception as exc:
         raise CompressError("Не удалось прочитать изображение: %s" % exc)
 
+    if im.mode not in ("RGB", "L", "CMYK"):
+        im = im.convert("RGB")
     exif = im.info.get("exif")
     icc = im.info.get("icc_profile")
     scale = 1.0
@@ -137,7 +143,7 @@ def compress_folder(folder, max_size_mb=DEFAULT_MAX_SIZE_MB,
     """
     if not os.path.isdir(folder):
         raise CompressError("Папка не найдена: %s" % folder)
-    max_size_bytes = int(float(max_size_mb) * 1024 * 1024)
+    max_size_bytes = int(float(max_size_mb) * BYTES_PER_MB)
     if max_size_bytes <= 0:
         raise CompressError("Целевой размер должен быть больше нуля")
 

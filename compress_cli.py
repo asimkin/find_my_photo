@@ -6,6 +6,7 @@ import os
 import sys
 
 from compress_core import (
+    BYTES_PER_MB,
     CompressError,
     DEFAULT_MAX_QUALITY,
     DEFAULT_MAX_SIZE_MB,
@@ -71,7 +72,7 @@ def _print_success(result):
     print("Ошибок: %d" % result["failed"])
     print(
         "Размер: %.1f МБ -> %.1f МБ"
-        % (result["total_before"] / 1e6, result["total_after"] / 1e6)
+        % (result["total_before"] / BYTES_PER_MB, result["total_after"] / BYTES_PER_MB)
     )
     for err in result["errors"]:
         print(" - %s: %s" % (err["path"], err["error"]))
@@ -108,7 +109,7 @@ def main(argv=None):
         return 1
 
     _print_success(result)
-    return 0
+    return 1 if result["failed"] else 0
 
 
 if __name__ == "__main__":
