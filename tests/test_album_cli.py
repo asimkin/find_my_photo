@@ -118,12 +118,14 @@ class CliIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, stdout)
         entries = sorted(os.listdir(out))
-        first = [name for name in entries if name.startswith("01_")]
-        second = [name for name in entries if name.startswith("02_")]
-        self.assertEqual(len(first), 1, entries)
-        self.assertEqual(len(second), 1, entries)
-        self.assertTrue(first[0].endswith(".jpg"))
-        self.assertTrue(second[0].endswith(".jpg"))
+        jpgs = [name for name in entries if name.endswith(".jpg")]
+        self.assertEqual(len(jpgs), 2, entries)
+        for name in jpgs:
+            self.assertIn(
+                name,
+                {"img_01.jpg", "img_02.jpg", "img_03.jpg", "img_04.jpg"},
+                entries,
+            )
         for name in ("report.md", "album.html", "analysis.jsonl"):
             self.assertTrue(os.path.exists(os.path.join(out, name)), name)
         self.assertNotIn("test-key", stdout)

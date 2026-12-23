@@ -266,12 +266,12 @@ class BuildAlbumTest(unittest.TestCase):
             )
 
         names = sorted(os.listdir(self.output))
-        selected_copies = [n for n in names if n[:2].isdigit() and n[2] == "_"]
+        selected_copies = [n for n in names if n.endswith(".jpg")]
         self.assertEqual(len(selected_copies), 3)
-        for index in range(1, 4):
-            self.assertTrue(
-                any(n.startswith("%02d_" % index) for n in selected_copies)
-            )
+        self.assertEqual(
+            selected_copies,
+            sorted(os.path.basename(p["path"]) for p in result["selected"]),
+        )
         for expected in ("report.md", "album.html", "analysis.jsonl"):
             self.assertTrue(os.path.isfile(os.path.join(self.output, expected)))
 
@@ -695,7 +695,7 @@ class BuildAlbumTest(unittest.TestCase):
         self.assertEqual(first["copied"], 3)
         self.assertTrue(
             any(
-                name[:2].isdigit() and name.endswith(".jpg")
+                name.endswith(".jpg")
                 for name in os.listdir(default_output)
             )
         )

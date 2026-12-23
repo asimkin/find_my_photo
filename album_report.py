@@ -36,34 +36,43 @@ def _sorted_by_time(photos):
     )
 
 
-def _prefix_width(count):
-    return max(2, len(str(count)))
+def _photo_basename(photo):
+    basename = photo.get("basename")
+    if not basename:
+        basename = os.path.basename(str(photo.get("path") or ""))
+    return str(basename)
+
+
+def _unique_names(photos, prefix=""):
+    """Вернуть имена копий без нумерации, разводя одинаковые basename суффиксами."""
+    used = set()
+    names = []
+    for photo in photos:
+        basename = _photo_basename(photo)
+        candidate = basename
+        if candidate in used:
+            stem, ext = os.path.splitext(basename)
+            counter = 2
+            while True:
+                candidate = "%s_%d%s" % (stem, counter, ext)
+                if candidate not in used:
+                    break
+                counter += 1
+        used.add(candidate)
+        names.append(prefix + candidate)
+    return names
 
 
 def _output_names(selected):
-    """Вернуть имена копий вида 01_<basename> в хронологическом порядке."""
+    """Вернуть имена копий (оригинальные basename) в хронологическом порядке."""
     ordered = _sorted_by_time(list(selected or []))
-    width = _prefix_width(len(ordered))
-    names = []
-    for index, photo in enumerate(ordered, 1):
-        basename = photo.get("basename")
-        if not basename:
-            basename = os.path.basename(str(photo.get("path") or ""))
-        names.append("%0*d_%s" % (width, index, basename))
-    return ordered, names
+    return ordered, _unique_names(ordered)
 
 
 def _reserve_names(reserve):
-    """Вернуть относительные имена копий запасных: reserve/01_<basename>..."""
+    """Вернуть относительные имена копий запасных: reserve/<basename>."""
     reserve = list(reserve or [])
-    width = _prefix_width(len(reserve))
-    names = []
-    for index, photo in enumerate(reserve, 1):
-        basename = photo.get("basename")
-        if not basename:
-            basename = os.path.basename(str(photo.get("path") or ""))
-        names.append("reserve/%0*d_%s" % (width, index, basename))
-    return names
+    return _unique_names(reserve, prefix="reserve/")
 
 
 def _basename_only(name):
@@ -300,13 +309,6 @@ h2 { margin: 32px 0 12px; font-size: 1.3rem; }
 
 def _esc(value):
     return html.escape(str(value if value is not None else ""), quote=True)
-
-
-def _photo_basename(photo):
-    basename = photo.get("basename")
-    if not basename:
-        basename = os.path.basename(str(photo.get("path") or ""))
-    return str(basename)
 
 
 def _card_html(photo, show_reason, src_name=None):

@@ -61,7 +61,7 @@ class OutputTest(unittest.TestCase):
     def _ts(self, hour, minute=0):
         return datetime(2026, 11, 20, hour, minute, 0).timestamp()
 
-    def test_copy_order_prefix_and_manifest(self):
+    def test_copy_order_names_and_manifest(self):
         a = _make_photo(self.source, "a.jpg", self._ts(18))
         b = _make_photo(self.source, "b.jpg", self._ts(19))
         meta = _make_meta(self.output)
@@ -71,14 +71,14 @@ class OutputTest(unittest.TestCase):
         )
         self.assertEqual(result["output_folder"], self.output)
         self.assertEqual(result["copied"], 2)
-        self.assertEqual(result["manifest"], ["01_a.jpg", "02_b.jpg"])
+        self.assertEqual(result["manifest"], ["a.jpg", "b.jpg"])
         self.assertTrue(
-            os.path.exists(os.path.join(self.output, "01_a.jpg"))
+            os.path.exists(os.path.join(self.output, "a.jpg"))
         )
         self.assertTrue(
-            os.path.exists(os.path.join(self.output, "02_b.jpg"))
+            os.path.exists(os.path.join(self.output, "b.jpg"))
         )
-        with open(os.path.join(self.output, "01_a.jpg"), "rb") as fh:
+        with open(os.path.join(self.output, "a.jpg"), "rb") as fh:
             self.assertEqual(fh.read(), b"photo:a.jpg")
         with open(
             os.path.join(self.output, "album_manifest.json"),
@@ -86,7 +86,7 @@ class OutputTest(unittest.TestCase):
             encoding="utf-8",
         ) as fh:
             manifest = json.load(fh)
-        self.assertEqual(manifest, ["01_a.jpg", "02_b.jpg"])
+        self.assertEqual(manifest, ["a.jpg", "b.jpg"])
         self.assertTrue(
             os.path.exists(os.path.join(self.output, "report.md"))
         )
@@ -100,17 +100,17 @@ class OutputTest(unittest.TestCase):
         c = _make_photo(self.source, "c.jpg", self._ts(20))
         meta = _make_meta(self.output)
         first = album_report.write_outputs(self.output, [a, b, c], [], meta)
-        self.assertEqual(first["manifest"], ["01_a.jpg", "02_b.jpg", "03_c.jpg"])
+        self.assertEqual(first["manifest"], ["a.jpg", "b.jpg", "c.jpg"])
         keep_path = os.path.join(self.output, "keep.txt")
         with open(keep_path, "w", encoding="utf-8") as fh:
             fh.write("не трогать")
 
         second = album_report.write_outputs(self.output, [a, b], [], meta)
         self.assertEqual(second["copied"], 2)
-        self.assertEqual(second["manifest"], ["01_a.jpg", "02_b.jpg"])
-        self.assertTrue(os.path.exists(os.path.join(self.output, "01_a.jpg")))
-        self.assertTrue(os.path.exists(os.path.join(self.output, "02_b.jpg")))
-        self.assertFalse(os.path.exists(os.path.join(self.output, "03_c.jpg")))
+        self.assertEqual(second["manifest"], ["a.jpg", "b.jpg"])
+        self.assertTrue(os.path.exists(os.path.join(self.output, "a.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "b.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(self.output, "c.jpg")))
         self.assertTrue(os.path.exists(keep_path))
 
     def test_manifest_traversal_is_ignored(self):
@@ -123,16 +123,18 @@ class OutputTest(unittest.TestCase):
             "w",
             encoding="utf-8",
         ) as fh:
-            json.dump(["../outside.txt", "01_old.jpg"], fh)
-        with open(
-            os.path.join(self.output, "01_old.jpg"), "wb"
-        ) as fh:
-            fh.write(b"old")
+            json.dump(["../outside.txt", "01_legacy.jpg", "old.jpg"], fh)
+        for name in ("01_legacy.jpg", "old.jpg"):
+            with open(os.path.join(self.output, name), "wb") as fh:
+                fh.write(b"old")
         a = _make_photo(self.source, "a.jpg", self._ts(18))
         album_report.write_outputs(self.output, [a], [], _make_meta(self.output))
         self.assertTrue(os.path.exists(outside))
-        self.assertFalse(os.path.exists(os.path.join(self.output, "01_old.jpg")))
-        self.assertTrue(os.path.exists(os.path.join(self.output, "01_a.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(self.output, "old.jpg")))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.output, "01_legacy.jpg"))
+        )
+        self.assertTrue(os.path.exists(os.path.join(self.output, "a.jpg")))
 
     def test_html_escapes_caption_and_quotes_links(self):
         photo = _make_photo(
@@ -147,8 +149,8 @@ class OutputTest(unittest.TestCase):
         )
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;", html)
-        encoded = urllib.parse.quote("01_Для соц сетей 01.jpg")
-        self.assertTrue(encoded.startswith("01_%D0%94"))
+        encoded = urllib.parse.quote("Для соц сетей 01.jpg")
+        self.assertTrue(encoded.startswith("%D0%94"))
         self.assertTrue(encoded.endswith("%2001.jpg"))
         self.assertIn('src="' + encoded + '"', html)
         self.assertIn('loading="lazy"', html)
@@ -183,7 +185,7 @@ class OutputTest(unittest.TestCase):
             "| № | файл | время | сцена | beauty | interest | подпись | причина |",
             md,
         )
-        self.assertIn("01_a.jpg", md)
+        self.assertIn("a.jpg", md)
         self.assertIn("18:30", md)
         self.assertIn("stage", md)
         self.assertIn("cat-first:stage", md)
@@ -216,14 +218,14 @@ class OutputTest(unittest.TestCase):
             self.output, [a], [reserve_1, reserve_2], _make_meta(self.output)
         )
         expected_manifest = [
-            "01_a.jpg",
-            "reserve/01_Для соц сетей 02.jpg",
-            "reserve/02_b.jpg",
+            "a.jpg",
+            "reserve/Для соц сетей 02.jpg",
+            "reserve/b.jpg",
         ]
         self.assertEqual(result["manifest"], expected_manifest)
         self.assertEqual(result["copied"], 1)
         reserve_copy = os.path.join(
-            self.output, "reserve", "01_Для соц сетей 02.jpg"
+            self.output, "reserve", "Для соц сетей 02.jpg"
         )
         self.assertTrue(os.path.exists(reserve_copy))
         with open(reserve_copy, "rb") as fh:
@@ -237,11 +239,65 @@ class OutputTest(unittest.TestCase):
         html = album_report.render_html(
             [a], [reserve_1, reserve_2], _make_meta(self.output)
         )
-        src_1 = urllib.parse.quote("reserve/01_Для соц сетей 02.jpg")
-        src_2 = urllib.parse.quote("reserve/02_b.jpg")
+        src_1 = urllib.parse.quote("reserve/Для соц сетей 02.jpg")
+        src_2 = urllib.parse.quote("reserve/b.jpg")
         self.assertIn('src="' + src_1 + '"', html)
         self.assertIn('src="' + src_2 + '"', html)
-        self.assertTrue(src_1.startswith("reserve/01_%D0%94"))
+        self.assertTrue(src_1.startswith("reserve/%D0%94"))
+
+    def test_same_basename_gets_deterministic_suffixes(self):
+        dir_1 = os.path.join(self.source, "day1")
+        dir_2 = os.path.join(self.source, "day2")
+        os.makedirs(dir_1)
+        os.makedirs(dir_2)
+        first = _make_photo(dir_1, "x.jpg", self._ts(18))
+        second = _make_photo(dir_2, "x.jpg", self._ts(19))
+        with open(second["path"], "wb") as fh:
+            fh.write(b"second")
+        reserve_1 = _make_photo(dir_1, "r.jpg", self._ts(20), reason=None)
+        reserve_2 = _make_photo(dir_2, "r.jpg", self._ts(21), reason=None)
+        with open(reserve_2["path"], "wb") as fh:
+            fh.write(b"reserve-second")
+        result = album_report.write_outputs(
+            self.output,
+            [second, first],
+            [reserve_1, reserve_2],
+            _make_meta(self.output),
+        )
+        expected = [
+            "x.jpg",
+            "x_2.jpg",
+            "reserve/r.jpg",
+            "reserve/r_2.jpg",
+        ]
+        self.assertEqual(result["manifest"], expected)
+        self.assertEqual(result["copied"], 2)
+        with open(os.path.join(self.output, "x.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), b"photo:x.jpg")
+        with open(os.path.join(self.output, "x_2.jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), b"second")
+        with open(
+            os.path.join(self.output, "album_manifest.json"),
+            "r",
+            encoding="utf-8",
+        ) as fh:
+            self.assertEqual(json.load(fh), expected)
+        with open(
+            os.path.join(self.output, "report.md"), "r", encoding="utf-8"
+        ) as fh:
+            report = fh.read()
+        self.assertIn("| 1 | x.jpg |", report)
+        self.assertIn("| 2 | x_2.jpg |", report)
+        with open(
+            os.path.join(self.output, "album.html"), "r", encoding="utf-8"
+        ) as fh:
+            page = fh.read()
+        srcs = re.findall(r'<img[^>]+src="([^"]+)"', page)
+        resolved = [urllib.parse.unquote(src) for src in srcs]
+        self.assertEqual(resolved, expected)
+        for relative in resolved:
+            full = os.path.join(self.output, *relative.split("/"))
+            self.assertTrue(os.path.exists(full), relative)
 
     def test_second_run_removes_stale_reserve_and_keeps_unrelated(self):
         a = _make_photo(self.source, "a.jpg", self._ts(18))
@@ -252,7 +308,7 @@ class OutputTest(unittest.TestCase):
         first = album_report.write_outputs(self.output, [a], [r1, r2], meta)
         self.assertEqual(
             first["manifest"],
-            ["01_a.jpg", "reserve/01_res1.jpg", "reserve/02_res2.jpg"],
+            ["a.jpg", "reserve/res1.jpg", "reserve/res2.jpg"],
         )
         keep_root = os.path.join(self.output, "keep.txt")
         keep_reserve = os.path.join(self.output, "reserve", "keep.txt")
@@ -262,24 +318,24 @@ class OutputTest(unittest.TestCase):
 
         second = album_report.write_outputs(self.output, [a], [r3], meta)
         self.assertEqual(
-            second["manifest"], ["01_a.jpg", "reserve/01_res3.jpg"]
+            second["manifest"], ["a.jpg", "reserve/res3.jpg"]
         )
         self.assertTrue(
-            os.path.exists(os.path.join(self.output, "reserve", "01_res3.jpg"))
+            os.path.exists(os.path.join(self.output, "reserve", "res3.jpg"))
         )
         self.assertFalse(
-            os.path.exists(os.path.join(self.output, "reserve", "01_res1.jpg"))
+            os.path.exists(os.path.join(self.output, "reserve", "res1.jpg"))
         )
         self.assertFalse(
-            os.path.exists(os.path.join(self.output, "reserve", "02_res2.jpg"))
+            os.path.exists(os.path.join(self.output, "reserve", "res2.jpg"))
         )
         self.assertTrue(os.path.exists(keep_root))
         self.assertTrue(os.path.exists(keep_reserve))
 
         third = album_report.write_outputs(self.output, [a], [], meta)
-        self.assertEqual(third["manifest"], ["01_a.jpg"])
+        self.assertEqual(third["manifest"], ["a.jpg"])
         self.assertFalse(
-            os.path.exists(os.path.join(self.output, "reserve", "01_res3.jpg"))
+            os.path.exists(os.path.join(self.output, "reserve", "res3.jpg"))
         )
         self.assertTrue(os.path.exists(keep_root))
         self.assertTrue(os.path.exists(keep_reserve))
@@ -299,9 +355,9 @@ class OutputTest(unittest.TestCase):
             page = fh.read()
         srcs = re.findall(r'<img[^>]+src="([^"]+)"', page)
         resolved = [urllib.parse.unquote(src) for src in srcs]
-        self.assertIn("01_a.jpg", resolved)
-        self.assertIn("02_Для соц сетей.jpg", resolved)
-        self.assertIn("reserve/01_r.jpg", resolved)
+        self.assertIn("a.jpg", resolved)
+        self.assertIn("Для соц сетей.jpg", resolved)
+        self.assertIn("reserve/r.jpg", resolved)
         self.assertEqual(len(resolved), 3)
         for relative in resolved:
             full = os.path.join(self.output, *relative.split("/"))
@@ -329,7 +385,7 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(result["copied"], 2)
         self.assertEqual(
             result["manifest"],
-            ["01_a.jpg", "02_c.jpg", "reserve/01_r_ok.jpg"],
+            ["a.jpg", "c.jpg", "reserve/r_ok.jpg"],
         )
         warnings = meta["warnings"]
         self.assertTrue(
@@ -340,12 +396,12 @@ class OutputTest(unittest.TestCase):
             any("не удалось скопировать r_missing.jpg" in w for w in warnings),
             warnings,
         )
-        self.assertTrue(os.path.exists(os.path.join(self.output, "01_a.jpg")))
-        self.assertTrue(os.path.exists(os.path.join(self.output, "02_c.jpg")))
-        self.assertFalse(os.path.exists(os.path.join(self.output, "02_b.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "a.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "c.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(self.output, "b.jpg")))
         self.assertTrue(
             os.path.exists(
-                os.path.join(self.output, "reserve", "01_r_ok.jpg")
+                os.path.join(self.output, "reserve", "r_ok.jpg")
             )
         )
         with open(
@@ -353,7 +409,7 @@ class OutputTest(unittest.TestCase):
         ) as fh:
             report = fh.read()
         self.assertIn("не удалось скопировать b.jpg", report)
-        self.assertNotIn("02_b.jpg", report)
+        self.assertNotIn("| b.jpg |", report)
         with open(
             os.path.join(self.output, "album.html"), "r", encoding="utf-8"
         ) as fh:
@@ -361,7 +417,7 @@ class OutputTest(unittest.TestCase):
         srcs = re.findall(r'<img[^>]+src="([^"]+)"', page)
         resolved = [urllib.parse.unquote(src) for src in srcs]
         self.assertEqual(
-            resolved, ["01_a.jpg", "02_c.jpg", "reserve/01_r_ok.jpg"]
+            resolved, ["a.jpg", "c.jpg", "reserve/r_ok.jpg"]
         )
         for relative in resolved:
             full = os.path.join(self.output, *relative.split("/"))
